@@ -1588,9 +1588,12 @@ async fn intake_issue_create(
 }
 
 /// GET /api/public/workspaces/{slug}/projects/{project_id}/anchor/
+/// GET /api/public/workspaces/{slug}/projects/{project_id}/anchor/
+/// Only active project members may resolve a project ID to its share anchor;
+/// non-members and inactive members receive the same 404 as unpublished projects.
 async fn workspace_project_anchor(
     State(st): State<AppState>,
-    _user: MaybeUser,
+    user: CurrentUser,
     Path((slug, project_id)): Path<(String, Uuid)>,
 ) -> ApiResult {
     let row: Option<(Value,)> = sqlx::query_as(
@@ -1613,14 +1616,20 @@ async fn workspace_project_anchor(
         )
         FROM deploy_boards b
         JOIN workspaces w ON w.id = b.workspace_id
+        JOIN project_members pm ON pm.project_id = b.project_id AND pm.workspace_id = b.workspace_id
         WHERE w.slug = $1 AND b.project_id = $2
           AND b.entity_identifier = $2 AND b.entity_name = 'project'
           AND b.deleted_at IS NULL
+          AND w.deleted_at IS NULL
           AND NOT b.is_disabled
+          AND pm.member_id = $3
+          AND pm.is_active = true
+          AND pm.deleted_at IS NULL
         LIMIT 1",
     )
     .bind(&slug)
     .bind(project_id)
+    .bind(user.id)
     .fetch_optional(&st.db)
     .await?;
 

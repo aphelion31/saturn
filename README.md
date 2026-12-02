@@ -29,7 +29,7 @@
 
 > **Note:** Saturn is a Rust rewrite of [Plane](https://github.com/makeplane/plane), the open source project
 > management tool. Plane's Django + Celery + Redis + RabbitMQ + Node backend is replaced by one small Rust binary
-> (`axum` + `sqlx`). Plane's React Router SPAs are synced to `1.5.1` (`preview @ 723bb178f9`), rebranded to
+> (`axum` + `sqlx`). Plane's React Router SPAs are synced to `1.5.1` (`preview @ ded6c868ab`), rebranded to
 > **Saturn** with a custom terracotta ringed-planet emblem and warm terracotta/parchment/obsidian default theme, built with **Bun `1.4.4`** (`bun.lock`), and served by
 > the same binary as static files. Saturn keeps Plane's PostgreSQL schema, sessions, password hashes (with
 > Argon2id default + transparent legacy `pbkdf2_sha256` upgrade), and API shapes so an existing Plane database
@@ -117,7 +117,7 @@ Numbers depend on the machine; rerun `tools/bench.sh <plane-checkout>` to measur
 
 ### Size & Footprint Comparison (Original Plane vs Saturn Rewrite)
 
-Measured directly against `../plane` (`preview @ 723bb178f9`) and `saturn` macOS arm64 release build:
+Measured directly against `../plane` (`preview @ ded6c868ab`) and `saturn` macOS arm64 release build:
 
 | Metric | Original Plane (`../plane`) | Saturn Rewrite (`saturn`) | Difference |
 | --- | --- | --- | --- |

@@ -95,6 +95,7 @@ fn code(name: &str) -> u32 {
         "EMAIL_CODE_ATTEMPT_EXHAUSTED_SIGN_IN" => 5100,
         "EMAIL_CODE_ATTEMPT_EXHAUSTED_SIGN_UP" => 5102,
         "INVALID_PASSWORD_TOKEN" => 5125,
+        "EXPIRED_PASSWORD_TOKEN" => 5130,
         "INVALID_PASSWORD" => 5020,
         "INCORRECT_OLD_PASSWORD" => 5135,
         "PASSWORD_ALREADY_SET" => 5145,
@@ -805,7 +806,17 @@ async fn forgot_space(
 struct ResetForm {
     password: Option<String>,
     confirm_password: Option<String>,
+    next_path: Option<String>,
 }
+
+fn decode_reset_uid(uid: &str) -> Option<Uuid> {
+    URL_SAFE_NO_PAD
+        .decode(uid.trim_end_matches('='))
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|s| Uuid::parse_str(&s).ok())
+}
+
 async fn reset(
     st: AppState,
     h: HeaderMap,
@@ -814,9 +825,15 @@ async fn reset(
     f: ResetForm,
     app: App,
 ) -> Result<Response, ApiError> {
+    let next = safe_next(f.next_path.as_deref());
     if !check_rate_limit(&h, "reset-password") {
-        return Ok(rate_limit_response());
+        return Ok(err_redirect(&st, app, &next, "RATE_LIMIT_EXCEEDED", None));
     }
+    let invalid_token_msg = if app == App::Space {
+        "EXPIRED_PASSWORD_TOKEN"
+    } else {
+        "INVALID_PASSWORD_TOKEN"
+    };
     let fail = |name: &str| {
         let mut q = url::form_urlencoded::Serializer::new(String::new());
         q.append_pair("error_code", &code(name).to_string())
@@ -834,13 +851,8 @@ async fn reset(
         )
             .into_response()
     };
-    let id = URL_SAFE_NO_PAD
-        .decode(uid)
-        .ok()
-        .and_then(|b| String::from_utf8(b).ok())
-        .and_then(|s| Uuid::parse_str(&s).ok());
-    let Some(id) = id else {
-        return Ok(fail("INVALID_PASSWORD_TOKEN"));
+    let Some(id) = decode_reset_uid(&uid) else {
+        return Ok(fail(invalid_token_msg));
     };
     let mut tx = st.db.begin().await?;
     let row: Option<(String,)> =
@@ -849,13 +861,13 @@ async fn reset(
             .fetch_optional(&mut *tx)
             .await?;
     let Some((hash,)) = row else {
-        return Ok(fail("INVALID_PASSWORD_TOKEN"));
+        return Ok(fail(invalid_token_msg));
     };
     if !reset_valid(&st.cfg.secret_key, id, &hash, &token, chrono::Utc::now().timestamp()) {
         return Ok(fail("INVALID_PASSWORD_TOKEN"));
     }
     let password = f.password.unwrap_or_default();
-    if f.confirm_password.as_deref() != Some(password.as_str()) || !strong(&password) {
+    if f.confirm_password.as_deref().is_some_and(|c| c != password) || !strong(&password) {
         return Ok(fail("PASSWORD_TOO_WEAK"));
     }
     let password_hash = session::hash_password_async(password).await?;
@@ -1571,5 +1583,27 @@ mod tests {
         assert!(!strong("password123"));
         assert!(!strong("12345678"));
         assert!(!strong("Ab1!"));
+    }
+
+    #[test]
+    fn reset_uid_and_error_codes() {
+        let id = Uuid::new_v4();
+        let unpadded = URL_SAFE_NO_PAD.encode(id.to_string());
+        let padded = format!("{unpadded}==");
+        assert_eq!(decode_reset_uid(&unpadded), Some(id));
+        assert_eq!(decode_reset_uid(&padded), Some(id));
+        // Upstream test case "MQ" ("1") is not a valid UUID -> must return None (400/redirect), not panic.
+        assert_eq!(decode_reset_uid("MQ"), None);
+        assert_eq!(decode_reset_uid("!!!"), None);
+        assert_eq!(decode_reset_uid("//8="), None);
+        assert_eq!(code("EXPIRED_PASSWORD_TOKEN"), 5130);
+        assert_eq!(code("RATE_LIMIT_EXCEEDED"), 5900);
+
+        let buckets = DashMap::new();
+        let mut h = HeaderMap::new();
+        h.insert(crate::web::PEER_HEADER, "198.51.100.42".parse().unwrap());
+        let now = Instant::now();
+        assert!(check_rate_limit_with_cap(&buckets, &h, "reset-password", 1.0, now));
+        assert!(!check_rate_limit_with_cap(&buckets, &h, "reset-password", 1.0, now));
     }
 }
