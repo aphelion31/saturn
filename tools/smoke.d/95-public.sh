@@ -75,6 +75,34 @@ code=$(curl -s -b "$other_jar" -o /dev/null -w '%{http_code}' -X DELETE "$BASE/a
 [[ "$code" == 404 ]] || { echo "✖ other user DELETE public asset -> $code (expected 404)" >&2; exit 1; }
 code=$(curl -s -b "$other_jar" -o /dev/null -w '%{http_code}' -X POST "$BASE/api/public/assets/v2/anchor/$ANCHOR/restore/$PUB_ASSET_ID/")
 [[ "$code" == 404 ]] || { echo "✖ other user restore public asset -> $code (expected 404)" >&2; exit 1; }
+
+# Plane #10402: project anchor lookup restricted to active project members
+call GET "/api/public/workspaces/$SLUG/projects/$PROJECT/anchor/"
+[[ "$(field '.anchor')" == "$ANCHOR" ]] || { echo "✖ member anchor lookup mismatch" >&2; exit 1; }
+anon_out=$(curl -s -w '\n%{http_code}' "$BASE/api/public/workspaces/$SLUG/projects/$PROJECT/anchor/")
+anon_code=${anon_out##*$'\n'}
+anon_body=${anon_out%$'\n'*}
+[[ "$anon_code" == 401 && "$anon_body" != *'"anchor"'* ]] || { echo "✖ anonymous anchor lookup -> $anon_code $anon_body" >&2; exit 1; }
+ANCHOR_WS_ID=$(psql "$DB" -X -q -Atc "SELECT workspace_id FROM projects WHERE id='$PROJECT'")
+UNPUB_PROJ=$(psql "$DB" -X -q -Atc "
+  WITH u AS (SELECT id FROM users WHERE email='$other_email'),
+  wm AS (INSERT INTO workspace_members (id, workspace_id, member_id, role, is_active, created_at, updated_at) SELECT gen_random_uuid(), '$ANCHOR_WS_ID', u.id, 15, true, now(), now() FROM u ON CONFLICT DO NOTHING),
+  p AS (INSERT INTO projects (id, name, identifier, workspace_id, network, created_at, updated_at) VALUES (gen_random_uuid(), 'Unpublished Smoke', 'UNPSMK', '$ANCHOR_WS_ID', 0, now(), now()) RETURNING id),
+  pm AS (INSERT INTO project_members (id, workspace_id, project_id, member_id, role, is_active, sort_order, created_at, updated_at) SELECT gen_random_uuid(), '$ANCHOR_WS_ID', p.id, u.id, 15, true, 65535, now(), now() FROM p, u)
+  SELECT id FROM p
+")
+pub_404=$(curl -s -b "$other_jar" -w '\n%{http_code}' "$BASE/api/public/workspaces/$SLUG/projects/$PROJECT/anchor/")
+unpub_404=$(curl -s -b "$other_jar" -w '\n%{http_code}' "$BASE/api/public/workspaces/$SLUG/projects/$UNPUB_PROJ/anchor/")
+[[ "${pub_404##*$'\n'}" == 404 && "${unpub_404##*$'\n'}" == 404 && "${pub_404%$'\n'*}" == "${unpub_404%$'\n'*}" ]] || {
+  echo "✖ non-member anchor lookup response differs from unpublished: $pub_404 vs $unpub_404" >&2
+  exit 1
+}
+psql "$DB" -X -q -c "INSERT INTO project_members (id, workspace_id, project_id, member_id, role, is_active, sort_order, created_at, updated_at) SELECT gen_random_uuid(), '$ANCHOR_WS_ID', '$PROJECT', id, 15, false, 65535, now(), now() FROM users WHERE email='$other_email'"
+inact_code=$(curl -s -b "$other_jar" -o /dev/null -w '%{http_code}' "$BASE/api/public/workspaces/$SLUG/projects/$PROJECT/anchor/")
+[[ "$inact_code" == 404 ]] || { echo "✖ inactive member anchor lookup -> $inact_code (expected 404)" >&2; exit 1; }
+psql "$DB" -X -q -c "DELETE FROM project_members WHERE project_id IN ('$PROJECT', '$UNPUB_PROJ') AND member_id=(SELECT id FROM users WHERE email='$other_email'); DELETE FROM workspace_members WHERE workspace_id='$ANCHOR_WS_ID' AND member_id=(SELECT id FROM users WHERE email='$other_email'); DELETE FROM projects WHERE id='$UNPUB_PROJ';"
+echo "✔ Plane #10402: project anchor lookup restricted to active project members"
+
 rm -f "$other_jar"
 echo "✔ Plane #10099: public Space asset writes scoped to uploader"
 
