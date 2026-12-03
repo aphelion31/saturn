@@ -9,7 +9,8 @@ import { initReactI18next } from "react-i18next";
 import ICU from "i18next-icu";
 import resourcesToBackend from "i18next-resources-to-backend";
 import { SUPPORTED_LANGUAGES, FALLBACK_LANGUAGE, LANGUAGE_STORAGE_KEY } from "../constants/language";
-import { NAMESPACES, DEFAULT_NAMESPACE } from "../constants/namespaces";
+import { NAMESPACES, DEFAULT_NAMESPACE, type TNamespace } from "../constants/namespaces";
+import { enResources } from "../locales/en";
 
 import type { i18n as I18nInstance } from "i18next";
 
@@ -18,7 +19,13 @@ export const i18nInstance: I18nInstance = i18n.createInstance();
 i18nInstance
   .use(ICU)
   .use(initReactI18next)
-  .use(resourcesToBackend((language: string, namespace: string) => import(`../locales/${language}/${namespace}.json`)));
+  .use(
+    resourcesToBackend((language: string, namespace: string) =>
+      language === FALLBACK_LANGUAGE && namespace in enResources
+        ? enResources[namespace as TNamespace]
+        : import(`../locales/${language}/${namespace}.json`)
+    )
+  );
 
 const initialLng =
   typeof window !== "undefined" ? localStorage.getItem(LANGUAGE_STORAGE_KEY) || FALLBACK_LANGUAGE : FALLBACK_LANGUAGE;
@@ -28,6 +35,9 @@ export const initPromise = i18nInstance
     lng: initialLng,
     fallbackLng: FALLBACK_LANGUAGE,
     supportedLngs: SUPPORTED_LANGUAGES.map((l) => l.value),
+    resources: {
+      [FALLBACK_LANGUAGE]: enResources,
+    },
     ns: NAMESPACES,
     defaultNS: DEFAULT_NAMESPACE,
     // fallbackNS ensures all namespaces are searched for any key, so components
@@ -46,7 +56,6 @@ export const initPromise = i18nInstance
     returnObjects: false,
     react: { useSuspense: false },
   })
-  // Eagerly pre-load all namespaces for the initial language so they're cached
-  // before any component renders. This prevents the re-render cascade that occurs
-  // when react-i18next triggers concurrent async loads for unloaded namespaces.
-  .then(() => i18nInstance.loadNamespaces(NAMESPACES));
+  // Eagerly pre-load all namespaces for non-bundled languages so they're cached
+  // before any component renders. Default language (`en`) is already bundled above.
+  .then(() => (initialLng === FALLBACK_LANGUAGE ? undefined : i18nInstance.loadNamespaces(NAMESPACES)));
