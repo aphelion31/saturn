@@ -14,12 +14,61 @@ const viteEnv = Object.keys(process.env)
     return a;
   }, {});
 
-export default defineConfig(() => ({
+export default defineConfig(({ isSsrBuild }) => ({
   define: {
     "process.env": JSON.stringify(viteEnv),
   },
   build: {
-    assetsInlineLimit: 0,
+    assetsInlineLimit: 4096,
+    ...(!isSsrBuild
+      ? {
+          rolldownOptions: {
+            output: {
+              codeSplitting: {
+                minSize: 25_000,
+                groups: [
+                  {
+                    name: "react-vendor",
+                    priority: 60,
+                    test: /node_modules[\\/](react|react-dom|react-router|scheduler|mobx|mobx-react|mobx-utils|swr|axios|next-themes)[\\/]/,
+                  },
+                  {
+                    name: "ui-vendor",
+                    priority: 55,
+                    test: /node_modules[\\/](@base-ui|@floating-ui|lucide-react|@makeplane[\\/]propel|cmdk|date-fns|lodash-es|clsx|tailwind-merge|class-variance-authority)[\\/]/,
+                  },
+                  {
+                    name: "i18n-core",
+                    priority: 52,
+                    test: /node_modules[\\/](i18next|react-i18next|i18next-icu|i18next-resources-to-backend)[\\/]|packages[\\/]i18n[\\/](dist|src)[\\/](?!locales[\\/](?!en[\\/]))/,
+                  },
+                  {
+                    name: "plane-packages",
+                    priority: 50,
+                    test: /packages[\\/](constants|types|utils|hooks|services|shared-state)[\\/]|packages[\\/]blocks[\\/](?!.*chart)/,
+                  },
+                  {
+                    name: "app-core",
+                    priority: 40,
+                    minShareCount: 2,
+                    test: /apps[\\/]web[\\/](store|services|helpers|lib|layouts|hooks[\\/](?!(use-parse-editor-content|use-page-fallback))|components[\\/](common|ui|icons|dropdowns|navigation|workspace|home|account|auth)[\\/])/,
+                  },
+                  {
+                    name: "editor-collab",
+                    priority: 25,
+                    test: /node_modules[\\/](@tiptap|prosemirror|yjs|y-|@hocuspocus|lowlight|highlight\.js|tiptap-markdown|happy-dom|jsx-dom-cjs)|packages[\\/]editor[\\/]/,
+                  },
+                  {
+                    name: "charts-pdf",
+                    priority: 20,
+                    test: /node_modules[\\/](recharts|d3-|@react-pdf|pdf-parse|emoji-picker-react)|packages[\\/]blocks[\\/].*chart/,
+                  },
+                ],
+              },
+            },
+          },
+        }
+      : {}),
   },
   plugins: [reactRouter(), tsconfigPaths({ projects: [path.resolve(__dirname, "tsconfig.json")] })],
   resolve: {
