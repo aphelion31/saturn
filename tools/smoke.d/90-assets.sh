@@ -136,3 +136,37 @@ FORGED_KEY=$(jq -r '.asset' /tmp/forged_upload.json)
 call DELETE "/api/workspaces/file-assets/$WS_ID/${FORGED_KEY#*/}/"
 echo "✔ Plane #10212: legacy file-asset POST forged identity fields ignored"
 
+# Plane #10427: legacy asset (project_id IS NULL) bound to an issue derives owning project & enforces guest/member isolation
+if [ -n "${ISSUE_ID:-}" ]; then
+  DB_ASSETS=${DATABASE_URL:-postgres://localhost/saturn}
+  call POST "/api/assets/v2/workspaces/$SLUG/" "{\"entity_type\":\"ISSUE_DESCRIPTION\",\"entity_identifier\":\"$ISSUE_ID\",\"name\":\"legacy_null.png\",\"type\":\"image/png\",\"size\":10}"
+  DERIVED_ASSET=$(field '.asset_id')
+  D_TOK=$(field '.upload_data.fields.token')
+  curl -s -o /dev/null -F "token=$D_TOK" -F "file=@-;filename=legacy_null.png" "$BASE/api/assets/v2/upload/$DERIVED_ASSET/" <<< "legacy body"
+  call PATCH "/api/assets/v2/workspaces/$SLUG/$DERIVED_ASSET/" '{}'
+  psql "$DB_ASSETS" -X -q -c "UPDATE file_assets SET project_id = NULL WHERE id = '$DERIVED_ASSET'; UPDATE projects SET guest_view_all_features = false WHERE id = '$PROJECT'"
+  OUTSIDER_EMAIL="asset-outsider-$RANDOM-$RANDOM@example.com"
+  OUTSIDER_TOK="asset-outsider-tok-$RANDOM-$RANDOM"
+  OUTSIDER_UID=$(psql "$DB_ASSETS" -At -v ON_ERROR_STOP=1 -v email="$OUTSIDER_EMAIL" -v admin="$EMAIL" -v ws="$WS_ID" -v tok="$OUTSIDER_TOK" <<< "
+    WITH u AS (
+      INSERT INTO users (id, email, username, password, display_name, token, is_active, last_login_medium, token_updated_at)
+      SELECT gen_random_uuid(), :'email', gen_random_uuid()::text, password, 'Outsider', gen_random_uuid()::text, true, 'email', now()
+      FROM users WHERE email = :'admin' RETURNING id
+    ),
+    wm AS (
+      INSERT INTO workspace_members (id, workspace_id, member_id, role, is_active, created_at, updated_at)
+      SELECT gen_random_uuid(), :'ws', u.id, 15, true, now(), now() FROM u
+    ),
+    at AS (
+      INSERT INTO api_tokens (id, token, label, user_type, user_id, workspace_id, is_active, created_at, updated_at)
+      SELECT gen_random_uuid(), :'tok', 'outsider', 0, u.id, :'ws', true, now(), now() FROM u
+    )
+    SELECT id FROM u
+  " | head -1)
+  code=$(curl -s -H "X-Api-Key: $OUTSIDER_TOK" -o /dev/null -w '%{http_code}' "$BASE/api/assets/v2/workspaces/$SLUG/$DERIVED_ASSET/")
+  [[ "$code" == 403 ]] || { echo "✖ non-member GET legacy issue asset -> $code (expected 403)" >&2; exit 1; }
+  psql "$DB_ASSETS" -Atc "DELETE FROM api_tokens WHERE user_id='$OUTSIDER_UID'; DELETE FROM workspace_members WHERE member_id='$OUTSIDER_UID'; DELETE FROM profiles WHERE user_id='$OUTSIDER_UID'; DELETE FROM user_notification_preferences WHERE user_id='$OUTSIDER_UID'; DELETE FROM users WHERE id='$OUTSIDER_UID'" >/dev/null
+  call DELETE "/api/assets/v2/workspaces/$SLUG/$DERIVED_ASSET/"
+  echo "✔ Plane #10427: legacy asset with NULL project_id enforces derived project membership"
+fi
+

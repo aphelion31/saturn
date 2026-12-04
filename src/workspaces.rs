@@ -706,6 +706,35 @@ async fn invites_list(State(st): State<AppState>, user: CurrentUser, Path(slug):
     .await
 }
 
+const INVITE_SHAPE_ERR: &str = "Emails must be a list of objects with an email and a role";
+
+fn parse_invite_emails(b: &Value) -> Result<Vec<(String, u64)>, ApiError> {
+    let raw = match b.get("emails") {
+        None | Some(Value::Null) => return Err(ApiError::bad("Emails are required")),
+        Some(Value::Array(arr)) if arr.is_empty() => return Err(ApiError::bad("Emails are required")),
+        Some(Value::Array(arr)) => arr,
+        Some(_) => return Err(ApiError::bad(INVITE_SHAPE_ERR)),
+    };
+    let mut parsed = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let obj = entry.as_object().ok_or_else(|| ApiError::bad(INVITE_SHAPE_ERR))?;
+        let raw_email = obj
+            .get("email")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::bad(INVITE_SHAPE_ERR))?;
+        let role = match obj.get("role") {
+            None => u64::from(GUEST as u16),
+            Some(Value::Number(n)) => n.as_u64().ok_or_else(|| ApiError::bad(INVITE_SHAPE_ERR))?,
+            Some(Value::String(rs)) if !rs.is_empty() && rs.bytes().all(|c| c.is_ascii_digit()) => {
+                rs.parse::<u64>().map_err(|_| ApiError::bad(INVITE_SHAPE_ERR))?
+            }
+            Some(_) => return Err(ApiError::bad(INVITE_SHAPE_ERR)),
+        };
+        parsed.push((raw_email.trim().to_lowercase(), role));
+    }
+    Ok(parsed)
+}
+
 /// Plane: create invites (admin). Invited role is capped at the caller's role.
 async fn invites_create(
     State(st): State<AppState>,
@@ -715,20 +744,15 @@ async fn invites_create(
 ) -> ApiResult {
     let ws = require_workspace(&st.db, &user, &slug).await?;
     ws.require(&[ADMIN])?;
-    let emails = b.get("emails").and_then(Value::as_array).cloned().unwrap_or_default();
-    if emails.is_empty() {
-        return Err(ApiError::bad("Emails are required"));
-    }
-    let mut rows: Vec<(String, i16)> = Vec::new();
-    for e in &emails {
-        let addr = s(e, "email").unwrap_or("").trim().to_lowercase();
+    let parsed = parse_invite_emails(&b)?;
+    let mut rows: Vec<(String, i16)> = Vec::with_capacity(parsed.len());
+    for (addr, role) in parsed {
         if !valid_email(&addr) {
             return Err(ApiError::bad(format!(
                 "Invalid email - {addr} provided a valid email address is required to send the invite"
             )));
         }
-        let role = e.get("role").and_then(Value::as_i64).unwrap_or(i64::from(GUEST));
-        if !(0..=i64::from(ws.role)).contains(&role) {
+        if role > ws.role as u64 {
             return Err(ApiError::bad("You cannot invite a user with higher role"));
         }
         rows.push((addr, role as i16));
@@ -2044,4 +2068,45 @@ async fn theme_delete(
         return Err(ApiError::not_found());
     }
     no_content()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invite_payload_rejects_malformed_and_non_decimal_roles() {
+        for bad in [
+            json!({}),
+            json!({"emails": []}),
+            json!({"emails": "a@b.com"}),
+            json!({"emails": ["a@b.com"]}),
+            json!({"emails": [{"role": 5}]}),
+            json!({"emails": [{"email": 123, "role": 5}]}),
+            json!({"emails": [{"email": "a@b.com", "role": "bad"}]}),
+            json!({"emails": [{"email": "a@b.com", "role": "²"}]}),
+            json!({"emails": [{"email": "a@b.com", "role": null}]}),
+            json!({"emails": [{"email": "a@b.com", "role": true}]}),
+            json!({"emails": [{"email": "a@b.com", "role": 5.5}]}),
+            json!({"emails": [{"email": "a@b.com", "role": -1}]}),
+        ] {
+            assert!(parse_invite_emails(&bad).is_err(), "expected error for {bad}");
+        }
+
+        assert_eq!(
+            parse_invite_emails(&json!({
+                "emails": [
+                    {"email": "A@B.COM"},
+                    {"email": "c@d.com", "role": 15},
+                    {"email": "e@f.com", "role": "15"}
+                ]
+            }))
+            .unwrap(),
+            vec![
+                ("a@b.com".to_string(), 5),
+                ("c@d.com".to_string(), 15),
+                ("e@f.com".to_string(), 15),
+            ]
+        );
+    }
 }

@@ -31,6 +31,7 @@ pub struct Config {
     pub storage_dir: std::path::PathBuf,
     pub file_size_limit: i64,
     pub cookie_secure: bool,
+    pub live_server_secret_key: Option<String>,
 }
 
 impl FromRef<AppState> for PgPool {
@@ -420,6 +421,11 @@ pub fn sanitize_html(html: &str) -> Result<String, ApiError> {
         .collect();
         b.tag_attributes(tag_attrs);
         b.url_schemes(["http", "https", "mailto", "tel"].into_iter().collect());
+        b.filter_style_properties(
+            ["color", "background-color", "text-align", "width", "min-width"]
+                .into_iter()
+                .collect(),
+        );
         b.link_rel(None);
         b
     });
@@ -518,6 +524,34 @@ mod tests {
             out.contains(r#"<mention-component entity_identifier="u1" entity_name="user_mention">"#),
             "{out}"
         );
+    }
+
+    #[test]
+    fn sanitize_keeps_editor_inline_styles() {
+        let html = r#"<p style="text-align: center"><span style="color: #ff0000">a</span><mark style="background-color: #ffff00">b</mark></p><table style="min-width: 50px"><colgroup><col style="width: 150px"></colgroup><tbody><tr><th style="background-color: #eee">h</th></tr></tbody></table>"#;
+        let out = super::sanitize_html(html).unwrap();
+        for prop in [
+            "text-align",
+            "color",
+            "background-color",
+            "min-width",
+            "width",
+            "#ff0000",
+            "#ffff00",
+            "#eee",
+        ] {
+            assert!(out.contains(prop), "missing expected style fragment {prop} in: {out}");
+        }
+    }
+
+    #[test]
+    fn sanitize_drops_non_editor_inline_styles() {
+        let html = r#"<div style="position: fixed; inset: 0; z-index: 9999; background: url(https://evil.example/x); color: red">x</div>"#;
+        let out = super::sanitize_html(html).unwrap();
+        assert!(out.contains("color:red") || out.contains("color: red"), "{out}");
+        for dropped in ["position", "inset", "z-index", "url(", "evil.example"] {
+            assert!(!out.contains(dropped), "unexpected style fragment {dropped} in: {out}");
+        }
     }
 
     #[test]
