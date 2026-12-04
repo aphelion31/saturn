@@ -262,12 +262,14 @@ async fn create(
         ));
     }
     let members = member_list(&b)?;
-    let (desc_html, desc_text) = match s(&b, "description_html") {
-        Some(h) => {
+    let (desc_html, desc_text) = match b.get("description_html") {
+        Some(Value::String(h)) if !h.is_empty() => {
             let clean = sanitize_html(h)?;
-            (Some(clean.clone()), Some(strip_tags(&clean)))
+            (Some(json!(clean)), Some(json!(strip_tags(&clean))))
         }
-        None => (None, None),
+        Some(Value::String(_)) => (Some(json!("")), Some(json!(""))),
+        Some(v) if !v.is_null() => (Some(v.clone()), b.get("description_text").cloned()),
+        _ => (None, b.get("description_text").cloned()),
     };
     let mut tx = st.db.begin().await?;
     let id: Uuid = sqlx::query_scalar(
@@ -279,8 +281,8 @@ async fn create(
     )
     .bind(name)
     .bind(s(&b, "description"))
-    .bind(desc_html.map(|h| json!(h)))
-    .bind(desc_text.map(|t| json!(t)))
+    .bind(desc_html)
+    .bind(desc_text)
     .bind(start)
     .bind(target)
     .bind(status)
@@ -404,7 +406,9 @@ async fn update(
     }
     let members = member_list(&b)?;
     let mut body = b.clone();
-    if let Some(h) = s(&b, "description_html") {
+    if let Some(h) = s(&b, "description_html")
+        && !h.is_empty()
+    {
         let clean = sanitize_html(h)?;
         body["description_html"] = json!(clean);
         body["description_text"] = json!(strip_tags(&clean));

@@ -196,35 +196,22 @@ async fn lookup(
     slug: &str,
     id: Uuid,
 ) -> Result<(Value, bool, assets::PermAsset, i16), ApiError> {
-    type LookupAssetRow = (
-        Value,
-        bool,
-        Option<Uuid>,
-        Option<Uuid>,
-        Option<Uuid>,
-        Option<String>,
-        Option<Uuid>,
-    );
+    type LookupAssetRow = (Value, bool, Option<Uuid>, Option<String>, Option<Uuid>);
     let ws = require_workspace(&st.db, user, slug).await?;
     let row: Option<LookupAssetRow> = sqlx::query_as(
-        "SELECT attributes, is_uploaded, project_id, issue_id, comment_id, entity_type, created_by_id
+        "SELECT attributes, is_uploaded, project_id, entity_type, created_by_id
              FROM file_assets WHERE id=$1 AND workspace_id=$2 AND deleted_at IS NULL AND NOT is_deleted",
     )
     .bind(id)
     .bind(ws.workspace_id)
     .fetch_optional(&st.db)
     .await?;
-    let (attrs, uploaded, project, issue_id, comment_id, entity_type, created_by_id) =
-        row.ok_or_else(ApiError::not_found)?;
-    if let Some(project) = project {
-        let p = require_project(&st.db, user, slug, project).await?;
-        if assets::asset_hidden_from_guest(&st.db, project, user.id, p.restricted_guest(), issue_id, comment_id).await?
-        {
-            return Err(ApiError(
-                StatusCode::FORBIDDEN,
-                json!({"error": "You don't have access to this asset."}),
-            ));
-        }
+    let (attrs, uploaded, project, entity_type, created_by_id) = row.ok_or_else(ApiError::not_found)?;
+    if !assets::asset_project_accessible(&st.db, user.id, id, ws.workspace_id).await? {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            json!({"error": "You don't have access to this asset."}),
+        ));
     }
     Ok((
         attrs,

@@ -37,6 +37,8 @@ services:
       WEB_DIR: /srv/saturn/web
       STORAGE_DIR: /data/storage
       TRUST_PROXY: ${TRUST_PROXY:-1}
+      NUM_PROXIES: ${NUM_PROXIES:-1}
+      LIVE_SERVER_SECRET_KEY: ${LIVE_SERVER_SECRET_KEY:-}
       SATURN_JOBS: ${SATURN_JOBS:-1}
       FILE_SIZE_LIMIT: ${FILE_SIZE_LIMIT:-5242880}
       DB_POOL: ${DB_POOL:-20}

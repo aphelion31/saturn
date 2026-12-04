@@ -371,11 +371,19 @@ async fn create_workspace_asset(
         .fetch_optional(&st.db)
         .await?
     } else if let Some(pgid) = ids.page_id {
-        sqlx::query_scalar("SELECT project_id FROM project_pages WHERE page_id = $1 AND workspace_id = $2 AND deleted_at IS NULL LIMIT 1")
-            .bind(pgid)
-            .bind(ws.workspace_id)
-            .fetch_optional(&st.db)
-            .await?
+        sqlx::query_scalar(
+            "SELECT pp.project_id
+             FROM project_pages pp
+             JOIN project_members pm ON pm.project_id = pp.project_id AND pm.workspace_id = pp.workspace_id
+             WHERE pp.page_id = $1 AND pp.workspace_id = $2 AND pp.deleted_at IS NULL
+               AND pm.member_id = $3 AND pm.is_active AND pm.deleted_at IS NULL
+             LIMIT 1",
+        )
+        .bind(pgid)
+        .bind(ws.workspace_id)
+        .bind(user.id)
+        .fetch_optional(&st.db)
+        .await?
     } else if let Some(did) = ids.draft_issue_id {
         sqlx::query_scalar(
             "SELECT project_id FROM draft_issues WHERE id = $1 AND workspace_id = $2 AND deleted_at IS NULL",
@@ -825,44 +833,100 @@ async fn delete_asset(
     no_content()
 }
 
-pub(crate) async fn asset_hidden_from_guest(
+pub(crate) async fn asset_project_accessible(
     db: &sqlx::PgPool,
-    project_id: Uuid,
     user_id: Uuid,
-    restricted_guest: bool,
-    issue_id: Option<Uuid>,
-    comment_id: Option<Uuid>,
+    asset_id: Uuid,
+    workspace_id: Uuid,
 ) -> Result<bool, ApiError> {
-    if !restricted_guest {
-        return Ok(false);
-    }
-    let target_issue = match issue_id {
-        Some(id) => Some(id),
-        None => match comment_id {
-            Some(cid) => {
-                sqlx::query_scalar(
-                    "SELECT issue_id FROM issue_comments WHERE id = $1 AND project_id = $2 AND deleted_at IS NULL",
-                )
-                .bind(cid)
-                .bind(project_id)
-                .fetch_optional(db)
-                .await?
-            }
-            None => None,
-        },
-    };
-    let Some(iid) = target_issue else {
-        return Ok(false);
-    };
-    let own: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM issues WHERE id = $1 AND project_id = $2 AND created_by_id = $3 AND deleted_at IS NULL)",
+    type AssetOwnerRow = (
+        Option<String>,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<Uuid>,
+    );
+    let row: Option<AssetOwnerRow> = sqlx::query_as(
+        "SELECT f.entity_type, f.created_by_id, f.draft_issue_id, f.project_id, f.issue_id, f.comment_id,
+                i.project_id, i.created_by_id, c.project_id, ci.created_by_id,
+                (SELECT pp.project_id FROM project_pages pp
+                 WHERE pp.page_id = f.page_id AND pp.deleted_at IS NULL LIMIT 1)
+         FROM file_assets f
+         LEFT JOIN issues i ON i.id = f.issue_id
+         LEFT JOIN issue_comments c ON c.id = f.comment_id
+         LEFT JOIN issues ci ON ci.id = c.issue_id
+         WHERE f.id = $1 AND f.workspace_id = $2",
     )
-    .bind(iid)
-    .bind(project_id)
-    .bind(user_id)
-    .fetch_one(db)
+    .bind(asset_id)
+    .bind(workspace_id)
+    .fetch_optional(db)
     .await?;
-    Ok(!own)
+    let Some((
+        entity_type,
+        created_by_id,
+        draft_issue_id,
+        project_id,
+        issue_id,
+        comment_id,
+        issue_project_id,
+        issue_created_by_id,
+        comment_project_id,
+        comment_issue_created_by_id,
+        page_project_id,
+    )) = row
+    else {
+        return Ok(false);
+    };
+
+    if draft_issue_id.is_some()
+        || matches!(
+            entity_type.as_deref(),
+            Some("DRAFT_ISSUE_ATTACHMENT" | "DRAFT_ISSUE_DESCRIPTION")
+        )
+    {
+        return Ok(created_by_id == Some(user_id));
+    }
+
+    let Some(effective_project) = project_id
+        .or(issue_project_id)
+        .or(comment_project_id)
+        .or(page_project_id)
+    else {
+        return Ok(true);
+    };
+
+    let membership: Option<(i16, bool)> = sqlx::query_as(
+        "SELECT pm.role, COALESCE(p.guest_view_all_features, false)
+         FROM project_members pm
+         JOIN projects p ON p.id = pm.project_id AND p.workspace_id = pm.workspace_id AND p.deleted_at IS NULL
+         WHERE pm.workspace_id = $1 AND pm.project_id = $2 AND pm.member_id = $3
+           AND pm.is_active AND pm.deleted_at IS NULL",
+    )
+    .bind(workspace_id)
+    .bind(effective_project)
+    .bind(user_id)
+    .fetch_optional(db)
+    .await?;
+    let Some((role, guest_view_all)) = membership else {
+        return Ok(false);
+    };
+
+    if role != GUEST || guest_view_all {
+        return Ok(true);
+    }
+    if issue_id.is_some() {
+        return Ok(issue_created_by_id == Some(user_id));
+    }
+    if comment_id.is_some() {
+        return Ok(comment_issue_created_by_id == Some(user_id));
+    }
+    Ok(entity_type.as_deref() == Some("PROJECT_COVER"))
 }
 
 /// Members of the workspace may read its assets; project-scoped assets need project membership and guest visibility.
@@ -873,10 +937,9 @@ async fn readable_asset(
     asset_id: Uuid,
     project_id: Option<Uuid>,
 ) -> Result<(String, Value), ApiError> {
-    type ReadableAssetRow = (String, Value, Option<Uuid>, Option<Uuid>, Option<Uuid>);
     let ws = require_workspace(&st.db, user, slug).await?;
-    let row: Option<ReadableAssetRow> = sqlx::query_as(
-        "SELECT asset, attributes, project_id, issue_id, comment_id FROM file_assets
+    let row: Option<(String, Value)> = sqlx::query_as(
+        "SELECT asset, attributes FROM file_assets
          WHERE id = $1 AND workspace_id = $2 AND ($3::uuid IS NULL OR project_id = $3) AND is_uploaded AND deleted_at IS NULL",
     )
     .bind(asset_id)
@@ -884,15 +947,12 @@ async fn readable_asset(
     .bind(project_id)
     .fetch_optional(&st.db)
     .await?;
-    let (key, attrs, pid, issue_id, comment_id) = row.ok_or_else(ApiError::not_found)?;
-    if let Some(pid) = pid {
-        let p = require_project(&st.db, user, slug, pid).await?;
-        if asset_hidden_from_guest(&st.db, pid, user.id, p.restricted_guest(), issue_id, comment_id).await? {
-            return Err(ApiError(
-                StatusCode::FORBIDDEN,
-                json!({"error": "You don't have access to this asset."}),
-            ));
-        }
+    let (key, attrs) = row.ok_or_else(ApiError::not_found)?;
+    if !asset_project_accessible(&st.db, user.id, asset_id, ws.workspace_id).await? {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            json!({"error": "You don't have access to this asset."}),
+        ));
     }
     Ok((key, attrs))
 }
@@ -939,23 +999,17 @@ async fn check_asset(
     Path((slug, id)): Path<(String, Uuid)>,
 ) -> ApiResult {
     let ws = require_workspace(&st.db, &user, &slug).await?;
-    let row: Option<(Option<Uuid>, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
-        "SELECT project_id, issue_id, comment_id FROM file_assets WHERE id = $1 AND workspace_id = $2 AND deleted_at IS NULL",
+    let present: (bool,) = sqlx::query_as(
+        "SELECT EXISTS (SELECT 1 FROM file_assets WHERE id = $1 AND workspace_id = $2 AND deleted_at IS NULL)",
     )
     .bind(id)
     .bind(ws.workspace_id)
-    .fetch_optional(&st.db)
+    .fetch_one(&st.db)
     .await?;
-    let exists = match row {
-        None => false,
-        Some((None, _, _)) => true,
-        Some((Some(project), issue_id, comment_id)) => {
-            if let Ok(p) = require_project(&st.db, &user, &slug, project).await {
-                !asset_hidden_from_guest(&st.db, project, user.id, p.restricted_guest(), issue_id, comment_id).await?
-            } else {
-                false
-            }
-        }
+    let exists = if present.0 {
+        asset_project_accessible(&st.db, user.id, id, ws.workspace_id).await?
+    } else {
+        false
     };
     Ok(Json(json!({"exists": exists})))
 }
@@ -1035,11 +1089,19 @@ async fn duplicate_asset(
         .fetch_optional(&st.db)
         .await?
     } else if let Some(pgid) = ids.page_id {
-        sqlx::query_scalar("SELECT project_id FROM project_pages WHERE page_id = $1 AND workspace_id = $2 AND deleted_at IS NULL LIMIT 1")
-            .bind(pgid)
-            .bind(ws.workspace_id)
-            .fetch_optional(&st.db)
-            .await?
+        sqlx::query_scalar(
+            "SELECT pp.project_id
+             FROM project_pages pp
+             JOIN project_members pm ON pm.project_id = pp.project_id AND pm.workspace_id = pp.workspace_id
+             WHERE pp.page_id = $1 AND pp.workspace_id = $2 AND pp.deleted_at IS NULL
+               AND pm.member_id = $3 AND pm.is_active AND pm.deleted_at IS NULL
+             LIMIT 1",
+        )
+        .bind(pgid)
+        .bind(ws.workspace_id)
+        .bind(user.id)
+        .fetch_optional(&st.db)
+        .await?
     } else if let Some(did) = ids.draft_issue_id {
         sqlx::query_scalar(
             "SELECT project_id FROM draft_issues WHERE id = $1 AND workspace_id = $2 AND deleted_at IS NULL",
@@ -1074,6 +1136,14 @@ async fn duplicate_asset(
     Ok(Json(json!({"asset_id": new_id})))
 }
 
+const BULK_OWNED_FILTER: &str = "(file_assets.issue_id IS NULL OR EXISTS (SELECT 1 FROM issues i WHERE i.id = file_assets.issue_id AND i.project_id = $4))
+    AND (file_assets.comment_id IS NULL OR EXISTS (SELECT 1 FROM issue_comments ic WHERE ic.id = file_assets.comment_id AND ic.project_id = $4))
+    AND (
+        file_assets.page_id IS NULL
+        OR NOT EXISTS (SELECT 1 FROM project_pages pp WHERE pp.page_id = file_assets.page_id AND pp.deleted_at IS NULL)
+        OR EXISTS (SELECT 1 FROM project_pages pp WHERE pp.page_id = file_assets.page_id AND pp.project_id = $4 AND pp.deleted_at IS NULL)
+    )";
+
 async fn bulk_assets(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -1099,13 +1169,39 @@ async fn bulk_assets(
     if ids.is_empty() {
         return Err(ApiError::bad("No asset ids provided."));
     }
-    let typ: Option<String> = sqlx::query_scalar("SELECT entity_type FROM file_assets WHERE id = ANY($1) AND workspace_id = $2 AND created_by_id = $3 AND (project_id IS NULL OR project_id = $4) AND deleted_at IS NULL ORDER BY created_at LIMIT 1")
-        .bind(&ids).bind(p.workspace_id()).bind(user.id).bind(project).fetch_optional(&st.db).await?;
+    let typ: Option<String> = sqlx::query_scalar(&format!(
+        "SELECT entity_type FROM file_assets
+         WHERE id = ANY($1) AND workspace_id = $2 AND created_by_id = $3
+           AND (project_id IS NULL OR project_id = $4) AND deleted_at IS NULL
+           AND {BULK_OWNED_FILTER}
+         ORDER BY created_at LIMIT 1"
+    ))
+    .bind(&ids)
+    .bind(p.workspace_id())
+    .bind(user.id)
+    .bind(project)
+    .fetch_optional(&st.db)
+    .await?;
     let typ = typ.ok_or_else(ApiError::not_found)?;
     if typ == "PROJECT_COVER" {
         p.require(&[ADMIN])?;
-        let id: Uuid = sqlx::query_scalar("UPDATE file_assets SET project_id = $4 WHERE id = (SELECT id FROM file_assets WHERE id = ANY($1) AND workspace_id = $2 AND created_by_id = $3 AND (project_id IS NULL OR project_id = $4) AND deleted_at IS NULL ORDER BY created_at LIMIT 1) RETURNING id")
-            .bind(&ids).bind(p.workspace_id()).bind(user.id).bind(project).fetch_one(&st.db).await?;
+        let id: Uuid = sqlx::query_scalar(&format!(
+            "UPDATE file_assets SET project_id = $4
+             WHERE id = (
+                 SELECT id FROM file_assets
+                 WHERE id = ANY($1) AND workspace_id = $2 AND created_by_id = $3
+                   AND (project_id IS NULL OR project_id = $4) AND deleted_at IS NULL
+                   AND {BULK_OWNED_FILTER}
+                 ORDER BY created_at LIMIT 1
+             )
+             RETURNING id"
+        ))
+        .bind(&ids)
+        .bind(p.workspace_id())
+        .bind(user.id)
+        .bind(project)
+        .fetch_one(&st.db)
+        .await?;
         sqlx::query(
             "UPDATE projects SET cover_image_asset_id = $1 WHERE id = $2 AND workspace_id = $3 AND deleted_at IS NULL",
         )
@@ -1120,21 +1216,21 @@ async fn bulk_assets(
         return no_content();
     }
     let sql = match typ.as_str() {
-        "ISSUE_DESCRIPTION" => {
-            "UPDATE file_assets SET issue_id = $5, project_id = $4 WHERE id = ANY($1) AND workspace_id = $2 AND created_by_id = $3 AND (project_id IS NULL OR project_id = $4) AND deleted_at IS NULL AND EXISTS (SELECT 1 FROM issues WHERE id = $5 AND project_id = $4 AND workspace_id = $2 AND deleted_at IS NULL)"
-        }
-        "COMMENT_DESCRIPTION" => {
-            "UPDATE file_assets SET comment_id = $5, project_id = $4 WHERE id = ANY($1) AND workspace_id = $2 AND created_by_id = $3 AND (project_id IS NULL OR project_id = $4) AND deleted_at IS NULL AND EXISTS (SELECT 1 FROM issue_comments WHERE id = $5 AND project_id = $4 AND workspace_id = $2 AND deleted_at IS NULL)"
-        }
-        "PAGE_DESCRIPTION" => {
-            "UPDATE file_assets SET page_id = $5, project_id = $4 WHERE id = ANY($1) AND workspace_id = $2 AND created_by_id = $3 AND (project_id IS NULL OR project_id = $4) AND deleted_at IS NULL AND EXISTS (SELECT 1 FROM project_pages WHERE page_id = $5 AND project_id = $4 AND workspace_id = $2 AND deleted_at IS NULL)"
-        }
-        "DRAFT_ISSUE_DESCRIPTION" => {
-            "UPDATE file_assets SET draft_issue_id = $5, project_id = $4 WHERE id = ANY($1) AND workspace_id = $2 AND created_by_id = $3 AND (project_id IS NULL OR project_id = $4) AND deleted_at IS NULL AND EXISTS (SELECT 1 FROM draft_issues WHERE id = $5 AND project_id = $4 AND workspace_id = $2 AND created_by_id = $3 AND deleted_at IS NULL)"
-        }
+        "ISSUE_DESCRIPTION" => format!(
+            "UPDATE file_assets SET issue_id = $5, project_id = $4 WHERE id = ANY($1) AND workspace_id = $2 AND created_by_id = $3 AND (project_id IS NULL OR project_id = $4) AND deleted_at IS NULL AND {BULK_OWNED_FILTER} AND EXISTS (SELECT 1 FROM issues WHERE id = $5 AND project_id = $4 AND workspace_id = $2 AND deleted_at IS NULL)"
+        ),
+        "COMMENT_DESCRIPTION" => format!(
+            "UPDATE file_assets SET comment_id = $5, project_id = $4 WHERE id = ANY($1) AND workspace_id = $2 AND created_by_id = $3 AND (project_id IS NULL OR project_id = $4) AND deleted_at IS NULL AND {BULK_OWNED_FILTER} AND EXISTS (SELECT 1 FROM issue_comments WHERE id = $5 AND project_id = $4 AND workspace_id = $2 AND deleted_at IS NULL)"
+        ),
+        "PAGE_DESCRIPTION" => format!(
+            "UPDATE file_assets SET page_id = $5, project_id = $4 WHERE id = ANY($1) AND workspace_id = $2 AND created_by_id = $3 AND (project_id IS NULL OR project_id = $4) AND deleted_at IS NULL AND {BULK_OWNED_FILTER} AND EXISTS (SELECT 1 FROM project_pages WHERE page_id = $5 AND project_id = $4 AND workspace_id = $2 AND deleted_at IS NULL)"
+        ),
+        "DRAFT_ISSUE_DESCRIPTION" => format!(
+            "UPDATE file_assets SET draft_issue_id = $5, project_id = $4 WHERE id = ANY($1) AND workspace_id = $2 AND created_by_id = $3 AND (project_id IS NULL OR project_id = $4) AND deleted_at IS NULL AND {BULK_OWNED_FILTER} AND EXISTS (SELECT 1 FROM draft_issues WHERE id = $5 AND project_id = $4 AND workspace_id = $2 AND created_by_id = $3 AND deleted_at IS NULL)"
+        ),
         _ => return no_content(),
     };
-    sqlx::query(sql)
+    sqlx::query(&sql)
         .bind(&ids)
         .bind(p.workspace_id())
         .bind(user.id)
@@ -1624,6 +1720,44 @@ async fn legacy_delete_user_asset(
     no_content()
 }
 
+fn legacy_asset_access_sql(user_param: &str) -> String {
+    format!(
+        "CASE
+            WHEN f.draft_issue_id IS NOT NULL OR f.entity_type IN ('DRAFT_ISSUE_ATTACHMENT', 'DRAFT_ISSUE_DESCRIPTION')
+                THEN f.created_by_id = {user_param}
+            ELSE COALESCE(
+                f.project_id,
+                (SELECT i.project_id FROM issues i WHERE i.id = f.issue_id),
+                (SELECT ic.project_id FROM issue_comments ic WHERE ic.id = f.comment_id),
+                (SELECT pp.project_id FROM project_pages pp WHERE pp.page_id = f.page_id AND pp.deleted_at IS NULL LIMIT 1)
+            ) IS NULL OR EXISTS (
+                SELECT 1 FROM project_members pm
+                JOIN projects pr ON pr.id = pm.project_id AND pr.workspace_id = pm.workspace_id AND pr.deleted_at IS NULL
+                WHERE pm.workspace_id = f.workspace_id
+                  AND pm.project_id = COALESCE(
+                      f.project_id,
+                      (SELECT i.project_id FROM issues i WHERE i.id = f.issue_id),
+                      (SELECT ic.project_id FROM issue_comments ic WHERE ic.id = f.comment_id),
+                      (SELECT pp.project_id FROM project_pages pp WHERE pp.page_id = f.page_id AND pp.deleted_at IS NULL LIMIT 1)
+                  )
+                  AND pm.member_id = {user_param} AND pm.is_active AND pm.deleted_at IS NULL
+                  AND (
+                      pm.role > 5 OR COALESCE(pr.guest_view_all_features, false)
+                      OR (f.issue_id IS NOT NULL AND EXISTS (
+                          SELECT 1 FROM issues i WHERE i.id = f.issue_id AND i.created_by_id = {user_param}
+                      ))
+                      OR (f.issue_id IS NULL AND f.comment_id IS NOT NULL AND EXISTS (
+                          SELECT 1 FROM issue_comments ic
+                          JOIN issues i ON i.id = ic.issue_id
+                          WHERE ic.id = f.comment_id AND i.created_by_id = {user_param}
+                      ))
+                      OR (f.issue_id IS NULL AND f.comment_id IS NULL AND f.entity_type = 'PROJECT_COVER')
+                  )
+            )
+        END"
+    )
+}
+
 /// GET /api/workspaces/file-assets/{workspace_id}/{asset_key}/
 async fn legacy_get_workspace_asset(
     State(st): State<AppState>,
@@ -1636,27 +1770,14 @@ async fn legacy_get_workspace_asset(
         return Err(ApiError::bad("Invalid asset key"));
     }
     let full_key = format!("{workspace_id}/{clean_key}");
+    let access_sql = legacy_asset_access_sql("$4");
     let rows: Vec<Value> = sqlx::query_scalar(&format!(
         "SELECT {FILE_ASSET_JSON} FROM file_assets f
          LEFT JOIN workspaces w ON w.id = f.workspace_id
          WHERE (f.asset = $1 OR f.asset = $2)
            AND f.workspace_id = $3
            AND f.deleted_at IS NULL
-           AND (f.project_id IS NULL OR EXISTS (
-               SELECT 1 FROM project_members pm
-               JOIN projects pr ON pr.id = pm.project_id AND pr.workspace_id = pm.workspace_id AND pr.deleted_at IS NULL
-               WHERE pm.workspace_id = f.workspace_id AND pm.project_id = f.project_id
-                 AND pm.member_id = $4 AND pm.is_active AND pm.deleted_at IS NULL
-                 AND (
-                     pm.role > 5 OR pr.guest_view_all_features
-                     OR COALESCE(f.issue_id, (SELECT ic.issue_id FROM issue_comments ic WHERE ic.id = f.comment_id AND ic.deleted_at IS NULL)) IS NULL
-                     OR EXISTS (
-                         SELECT 1 FROM issues i
-                         WHERE i.id = COALESCE(f.issue_id, (SELECT ic.issue_id FROM issue_comments ic WHERE ic.id = f.comment_id AND ic.deleted_at IS NULL))
-                           AND i.project_id = f.project_id AND i.created_by_id = $4 AND i.deleted_at IS NULL
-                     )
-                 )
-           ))
+           AND {access_sql}
          ORDER BY f.created_at DESC"
     ))
     .bind(&full_key)
@@ -1760,26 +1881,13 @@ async fn legacy_list_workspace_assets(
     Path(slug): Path<String>,
 ) -> ApiResult {
     let ws = require_workspace(&st.db, &user, &slug).await?;
+    let access_sql = legacy_asset_access_sql("$2");
     json_rows(
         sqlx::query_scalar(&format!(
             "SELECT {FILE_ASSET_JSON} FROM file_assets f
              JOIN workspaces w ON w.id = f.workspace_id
              WHERE f.workspace_id = $1 AND f.deleted_at IS NULL
-               AND (f.project_id IS NULL OR EXISTS (
-                   SELECT 1 FROM project_members pm
-                   JOIN projects pr ON pr.id = pm.project_id AND pr.workspace_id = pm.workspace_id AND pr.deleted_at IS NULL
-                   WHERE pm.workspace_id = f.workspace_id AND pm.project_id = f.project_id
-                     AND pm.member_id = $2 AND pm.is_active AND pm.deleted_at IS NULL
-                     AND (
-                         pm.role > 5 OR pr.guest_view_all_features
-                         OR COALESCE(f.issue_id, (SELECT ic.issue_id FROM issue_comments ic WHERE ic.id = f.comment_id AND ic.deleted_at IS NULL)) IS NULL
-                         OR EXISTS (
-                             SELECT 1 FROM issues i
-                             WHERE i.id = COALESCE(f.issue_id, (SELECT ic.issue_id FROM issue_comments ic WHERE ic.id = f.comment_id AND ic.deleted_at IS NULL))
-                               AND i.project_id = f.project_id AND i.created_by_id = $2 AND i.deleted_at IS NULL
-                         )
-                     )
-               ))
+               AND {access_sql}
              ORDER BY f.created_at DESC"
         ))
         .bind(ws.workspace_id)

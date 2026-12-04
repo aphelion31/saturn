@@ -157,6 +157,7 @@ pub async fn require_anchor(db: &sqlx::PgPool, anchor: &str) -> Result<BoardCtx,
          JOIN workspaces w ON w.id = b.workspace_id
          JOIN projects p ON p.id = b.project_id
          WHERE b.anchor = $1
+           AND b.entity_name = 'project'
            AND b.deleted_at IS NULL
            AND NOT b.is_disabled
            AND w.deleted_at IS NULL
@@ -226,6 +227,7 @@ async fn settings(State(st): State<AppState>, _user: MaybeUser, Path(anchor): Pa
         JOIN workspaces w ON w.id = b.workspace_id
         JOIN projects p ON p.id = b.project_id
         WHERE b.anchor = $1
+          AND b.entity_name = 'project'
           AND b.deleted_at IS NULL
           AND NOT b.is_disabled
           AND w.deleted_at IS NULL
@@ -1212,6 +1214,9 @@ async fn issue_votes_list(
     if !b.is_votes_enabled {
         return Ok(Json(json!([])));
     }
+    if !issue_in_board_scope(&st.db, &b, issue_id).await? {
+        return Ok(Json(json!([])));
+    }
 
     let rows: Value = sqlx::query_scalar(
         "SELECT COALESCE(jsonb_agg(jsonb_build_object(
@@ -1220,11 +1225,15 @@ async fn issue_votes_list(
             'workspace', v.workspace_id,
             'project', v.project_id,
             'actor', v.actor_id,
-            'actor_detail', jsonb_build_object(
+            'actor_details', jsonb_build_object(
                 'id', u.id,
                 'first_name', u.first_name,
                 'last_name', u.last_name,
                 'avatar', u.avatar,
+                'avatar_url', CASE
+                    WHEN u.avatar_asset_id IS NOT NULL THEN '/api/assets/v2/static/' || u.avatar_asset_id || '/'
+                    ELSE NULLIF(u.avatar, '')
+                END,
                 'display_name', u.display_name
             )
         ) ORDER BY v.created_at DESC), '[]'::jsonb)
@@ -1726,12 +1735,41 @@ async fn public_download_asset(
     Path((anchor, asset_id)): Path<(String, Uuid)>,
 ) -> Result<axum::response::Response, ApiError> {
     let b_ctx = require_anchor(&st.db, &anchor).await?;
-    let row: Option<(String, Value)> = sqlx::query_as(
-        "SELECT asset, attributes FROM file_assets
-         WHERE id = $1 AND workspace_id = $2 AND project_id = $3
-           AND entity_type IN ('ISSUE_DESCRIPTION', 'COMMENT_DESCRIPTION')
-           AND is_uploaded AND deleted_at IS NULL",
-    )
+    let row: Option<(String, Value)> = sqlx::query_as(&format!(
+        "SELECT f.asset, f.attributes
+         FROM file_assets f
+         WHERE f.id = $1 AND f.workspace_id = $2 AND f.project_id = $3
+           AND f.is_uploaded AND f.deleted_at IS NULL
+           AND (
+               (
+                   f.entity_type = 'ISSUE_DESCRIPTION'
+                   AND f.issue_id IS NOT NULL
+                   AND EXISTS (
+                       SELECT 1 FROM issues i
+                       WHERE i.id = f.issue_id
+                         AND i.project_id = $3
+                         AND i.workspace_id = $2
+                         AND {ACTIVE}
+                   )
+               )
+               OR (
+                   f.entity_type = 'COMMENT_DESCRIPTION'
+                   AND f.comment_id IS NOT NULL
+                   AND EXISTS (
+                       SELECT 1 FROM issue_comments c
+                       JOIN issues i ON i.id = c.issue_id
+                       WHERE c.id = f.comment_id
+                         AND c.project_id = $3
+                         AND c.workspace_id = $2
+                         AND c.access = 'EXTERNAL'
+                         AND c.deleted_at IS NULL
+                         AND i.project_id = $3
+                         AND i.workspace_id = $2
+                         AND {ACTIVE}
+                   )
+               )
+           )"
+    ))
     .bind(asset_id)
     .bind(b_ctx.workspace_id)
     .bind(b_ctx.project_id)
