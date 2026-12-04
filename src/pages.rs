@@ -897,6 +897,81 @@ fn frame(name: &str, typ: usize, subtype: Option<usize>, payload: &[u8]) -> Vec<
     out
 }
 
+const MAX_TRACKED_AWARENESS_CLIENTS: usize = 64;
+
+fn put_var_u64(mut n: u64, out: &mut Vec<u8>) {
+    while n >= 128 {
+        out.push((n as u8 & 127) | 128);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+fn get_var_u64(data: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut n = 0u64;
+    for i in 0..10 {
+        let b = *data.get(*pos)?;
+        *pos += 1;
+        if i == 9 && b > 1 {
+            return None;
+        }
+        n |= u64::from(b & 127) << (i * 7);
+        if b & 128 == 0 {
+            return Some(n);
+        }
+    }
+    None
+}
+
+/// Record client IDs and clocks announced by this socket so disconnect can broadcast `null` removals.
+fn track_awareness_update(payload: &[u8], tracked: &mut std::collections::HashMap<u64, u64>) {
+    let mut pos = 0;
+    let Some(count) = get_var_u64(payload, &mut pos).and_then(|n| usize::try_from(n).ok()) else {
+        return;
+    };
+    if count > payload.len().saturating_sub(pos) / 3 {
+        return;
+    }
+    for _ in 0..count {
+        let Some(client_id) = get_var_u64(payload, &mut pos) else {
+            return;
+        };
+        let Some(clock) = get_var_u64(payload, &mut pos) else {
+            return;
+        };
+        let Some(state) = get_buf(payload, &mut pos) else {
+            return;
+        };
+        if state.trim_ascii() == b"null" {
+            if tracked.get(&client_id).is_some_and(|&curr| clock >= curr) {
+                tracked.remove(&client_id);
+            }
+        } else if tracked.contains_key(&client_id) || tracked.len() < MAX_TRACKED_AWARENESS_CLIENTS {
+            tracked
+                .entry(client_id)
+                .and_modify(|c| *c = (*c).max(clock))
+                .or_insert(clock);
+        }
+    }
+}
+
+/// Encode a Yjs/Hocuspocus awareness frame marking each tracked client as removed (`null` state).
+fn encode_awareness_removal(name: &str, tracked: &std::collections::HashMap<u64, u64>) -> Option<Vec<u8>> {
+    if tracked.is_empty() {
+        return None;
+    }
+    let mut clients: Vec<(u64, u64)> = tracked.iter().map(|(&id, &clock)| (id, clock)).collect();
+    clients.sort_unstable_by_key(|(id, _)| *id);
+    let mut body = Vec::new();
+    put_var_u64(clients.len() as u64, &mut body);
+    for (client_id, clock) in clients {
+        put_var_u64(client_id, &mut body);
+        put_var_u64(clock.saturating_add(1), &mut body);
+        put_buf(b"null", &mut body);
+    }
+    Some(frame(name, 1, None, &body))
+}
+
 async fn persist_live(
     st: &AppState,
     project_id: Uuid,
@@ -1037,6 +1112,7 @@ async fn live_socket(mut socket: axum::extract::ws::WebSocket, st: AppState, use
         }
     };
     let mut rx = room.lock().await.events.subscribe();
+    let mut tracked_awareness = std::collections::HashMap::<u64, u64>::new();
     let mode_label: &[u8] = if read_only { b"read-only" } else { b"read-write" };
     if socket
         .send(Message::Binary(frame(name, 2, Some(2), mode_label).into()))
@@ -1056,7 +1132,17 @@ async fn live_socket(mut socket: axum::extract::ws::WebSocket, st: AppState, use
                     }
             }
             incoming=socket.recv()=> {
-                let Some(Ok(Message::Binary(data)))=incoming else { break };
+                let data = match incoming {
+                    Some(Ok(Message::Binary(data))) => data,
+                    Some(Ok(Message::Ping(v))) => {
+                        if socket.send(Message::Pong(v)).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    Some(Ok(Message::Pong(_))) => continue,
+                    _ => break,
+                };
                 let Ok(Some((_, _, ro_now, _))) =
                     resolve_live_access(&st.db, &q.workspace_slug, id, user.id, Some(project_id), "view").await
                 else {
@@ -1065,10 +1151,12 @@ async fn live_socket(mut socket: axum::extract::ws::WebSocket, st: AppState, use
                 let mut p=0; if get_buf(&data,&mut p)!=Some(name.as_bytes()) { break; }
                 let Some(typ)=get_var(&data,&mut p) else { break };
                 if typ==1 {
+                    let Some(payload) = get_buf(&data, &mut p) else { break };
                     if !read_only && !ro_now {
                         let writable: bool = sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM pages p WHERE {SCOPE} AND p.id=$5 AND NOT p.is_locked AND p.archived_at IS NULL)"))
                             .bind(workspace).bind(project_id).bind(user.id).bind(restricted).bind(id).fetch_one(&st.db).await.unwrap_or(false);
                         if writable {
+                            track_awareness_update(payload, &mut tracked_awareness);
                             let raw = data.to_vec();
                             let _=room.lock().await.events.send(raw.clone());
                             if let Some(payload) = encode_room_sync(id, "awareness", &raw) {
@@ -1134,6 +1222,12 @@ async fn live_socket(mut socket: axum::extract::ws::WebSocket, st: AppState, use
         }
     }
     drop(rx);
+    if let Some(removal) = encode_awareness_removal(name, &tracked_awareness) {
+        let _ = room.lock().await.events.send(removal.clone());
+        if let Some(payload) = encode_room_sync(id, "awareness", &removal) {
+            publish_room_notify(st.db.clone(), payload);
+        }
+    }
     let mut map = rooms.lock().await;
     if std::sync::Arc::strong_count(&room) == 2 {
         let mut r = room.lock().await;
@@ -1194,5 +1288,71 @@ mod tests {
         let merged = merge_yjs_state(&s1, &s2).expect("valid yjs states merge");
         assert!(!merged.is_empty());
         assert!(crate::live_doc::formats(&merged).is_ok());
+    }
+
+    fn awareness_payload(entries: &[(u64, u64, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        put_var_u64(entries.len() as u64, &mut out);
+        for &(id, clock, state) in entries {
+            put_var_u64(id, &mut out);
+            put_var_u64(clock, &mut out);
+            put_buf(state, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn awareness_tracking_and_removal_encoding() {
+        let page = Uuid::new_v4().to_string();
+        let mut tracked = std::collections::HashMap::new();
+        let big_client = u64::from(u32::MAX) + 7;
+
+        let p1 = awareness_payload(&[(10, 3, br#"{"user":"a"}"#), (big_client, 5, br#"{"user":"b"}"#)]);
+        track_awareness_update(&p1, &mut tracked);
+        assert_eq!(tracked.get(&10), Some(&3));
+        assert_eq!(tracked.get(&big_client), Some(&5));
+
+        // Older null clock is ignored; higher clock updates; matching/newer null removes.
+        track_awareness_update(
+            &awareness_payload(&[(10, 2, b"null"), (big_client, 9, br#"{"user":"b2"}"#)]),
+            &mut tracked,
+        );
+        assert_eq!(tracked.get(&10), Some(&3));
+        assert_eq!(tracked.get(&big_client), Some(&9));
+
+        track_awareness_update(&awareness_payload(&[(10, 3, b" null ")]), &mut tracked);
+        assert!(!tracked.contains_key(&10));
+        assert_eq!(tracked.len(), 1);
+
+        let removal = encode_awareness_removal(&page, &tracked).expect("remaining client encoded");
+        let mut pos = 0;
+        assert_eq!(get_buf(&removal, &mut pos), Some(page.as_bytes()));
+        assert_eq!(get_var(&removal, &mut pos), Some(1));
+        let body = get_buf(&removal, &mut pos).expect("awareness payload");
+        assert_eq!(pos, removal.len());
+
+        let mut bp = 0;
+        assert_eq!(get_var_u64(body, &mut bp), Some(1));
+        assert_eq!(get_var_u64(body, &mut bp), Some(big_client));
+        assert_eq!(get_var_u64(body, &mut bp), Some(10));
+        assert_eq!(get_buf(body, &mut bp), Some(b"null".as_slice()));
+        assert_eq!(bp, body.len());
+
+        track_awareness_update(body, &mut tracked);
+        assert!(tracked.is_empty());
+        assert!(encode_awareness_removal(&page, &tracked).is_none());
+    }
+
+    #[test]
+    fn awareness_tracking_handles_malformed_and_caps_clients() {
+        let mut tracked = std::collections::HashMap::new();
+        track_awareness_update(&[], &mut tracked);
+        track_awareness_update(&[0xff; 12], &mut tracked);
+        track_awareness_update(&[10, 1, 2], &mut tracked);
+        assert!(tracked.is_empty());
+
+        let entries: Vec<(u64, u64, &[u8])> = (1..=80).map(|i| (i, 1, b"{}".as_slice())).collect();
+        track_awareness_update(&awareness_payload(&entries), &mut tracked);
+        assert_eq!(tracked.len(), MAX_TRACKED_AWARENESS_CLIENTS);
     }
 }
