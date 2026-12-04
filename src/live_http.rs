@@ -14,6 +14,7 @@ use chrono::Utc;
 use pdf_writer::{Content, Name, Pdf, Rect, Ref, Str, TextStr};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::common::*;
@@ -54,7 +55,27 @@ fn validation_error(errors: Vec<Value>) -> (StatusCode, Json<Value>) {
     )
 }
 
-async fn convert_document(body: Result<Json<ConvertDocumentReq>, axum::extract::rejection::JsonRejection>) -> Response {
+fn is_live_server_secret(expected: Option<&str>, given: Option<&str>) -> bool {
+    let (Some(expected), Some(given)) = (expected, given) else {
+        return false;
+    };
+    if expected.is_empty() || given.is_empty() {
+        return false;
+    }
+    let a = Sha256::digest(expected.as_bytes());
+    let b = Sha256::digest(given.as_bytes());
+    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+async fn convert_document(
+    State(st): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: Result<Json<ConvertDocumentReq>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let given = headers.get("live-server-secret-key").and_then(|v| v.to_str().ok());
+    if !is_live_server_secret(st.cfg.live_server_secret_key.as_deref(), given) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "Unauthorized"}))).into_response();
+    }
     let Ok(Json(req)) = body else {
         return validation_error(vec![json!({"path": "", "message": "Invalid JSON body"})]).into_response();
     };
@@ -197,7 +218,17 @@ async fn pdf_export(
 
     let ws = match require_workspace(&st.db, &user, ws_slug).await {
         Ok(ws) => ws,
-        Err(_) => return pdf_err(StatusCode::NOT_FOUND, "Page content not found"),
+        Err(_) => {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "You do not have access to this workspace",
+                    "message": "You do not have access to this workspace",
+                    "code": "WORKSPACE_ACCESS_DENIED"
+                })),
+            )
+                .into_response();
+        }
     };
     if let Some(pid) = project_filter
         && require_project(&st.db, &user, ws_slug, pid).await.is_err()
@@ -774,5 +805,15 @@ mod tests {
         for bad in ["", ".", "..", "a/b", "a\\b", "a?b", "a#b", "a%20b", "a\x00b"] {
             assert!(!valid_workspace_slug(bad), "expected invalid slug: {bad:?}");
         }
+    }
+
+    #[test]
+    fn live_server_secret_requires_match() {
+        assert!(!is_live_server_secret(None, Some("secret")));
+        assert!(!is_live_server_secret(Some(""), Some("")));
+        assert!(!is_live_server_secret(Some("secret"), None));
+        assert!(!is_live_server_secret(Some("secret"), Some("")));
+        assert!(!is_live_server_secret(Some("secret"), Some("wrong")));
+        assert!(is_live_server_secret(Some("secret"), Some("secret")));
     }
 }

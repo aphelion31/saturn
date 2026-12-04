@@ -7,10 +7,26 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
 import type { TDocumentEventsServer } from "@plane/editor";
 import type { TDocumentEventsClient } from "@plane/editor/lib";
-import { DocumentCollaborativeEvents, getServerEventName } from "@plane/editor/lib";
 import { setToast } from "@plane/blocks/toast";
 // store
 import type { TPageInstance } from "@/store/pages/base-page";
+
+// Keep event mapping local so workspace sidebar dropdowns don't pull @plane/editor's TipTap/Yjs runtime into Home.
+const COLLABORATIVE_EVENT_MAP = {
+  lock: { client: "locked", server: "lock" },
+  unlock: { client: "unlocked", server: "unlock" },
+  archive: { client: "archived", server: "archive" },
+  unarchive: { client: "unarchived", server: "unarchive" },
+  "make-public": { client: "made-public", server: "make-public" },
+  "make-private": { client: "made-private", server: "make-private" },
+} as const;
+
+const getServerEventName = (clientEvent: TDocumentEventsClient): TDocumentEventsServer | undefined => {
+  for (const pair of Object.values(COLLABORATIVE_EVENT_MAP)) {
+    if (pair.client === clientEvent) return pair.server;
+  }
+  return undefined;
+};
 
 export type CollaborativeAction = {
   execute: (shouldSync?: boolean, recursive?: boolean) => Promise<void>;
@@ -35,27 +51,27 @@ export const useCollaborativePageActions = (props: Props) => {
   // @ts-expect-error - TODO: fix this
   const actionHandlerMap: Record<TDocumentEventsClient, CollaborativeAction> = useMemo(
     () => ({
-      [DocumentCollaborativeEvents.lock.client]: {
+      [COLLABORATIVE_EVENT_MAP.lock.client]: {
         execute: (shouldSync?: boolean, recursive?: boolean) => page.lock({ shouldSync, recursive }),
         errorMessage: "Page could not be locked. Please try again later.",
       },
-      [DocumentCollaborativeEvents.unlock.client]: {
+      [COLLABORATIVE_EVENT_MAP.unlock.client]: {
         execute: (shouldSync?: boolean, recursive?: boolean) => page.unlock({ shouldSync, recursive }),
         errorMessage: "Page could not be unlocked. Please try again later.",
       },
-      [DocumentCollaborativeEvents.archive.client]: {
+      [COLLABORATIVE_EVENT_MAP.archive.client]: {
         execute: (shouldSync?: boolean) => page.archive({ shouldSync }),
         errorMessage: "Page could not be archived. Please try again later.",
       },
-      [DocumentCollaborativeEvents.unarchive.client]: {
+      [COLLABORATIVE_EVENT_MAP.unarchive.client]: {
         execute: (shouldSync?: boolean) => page.restore({ shouldSync }),
         errorMessage: "Page could not be restored. Please try again later.",
       },
-      [DocumentCollaborativeEvents["make-public"].client]: {
+      [COLLABORATIVE_EVENT_MAP["make-public"].client]: {
         execute: (shouldSync?: boolean) => page.makePublic({ shouldSync }),
         errorMessage: "Page could not be made public. Please try again later.",
       },
-      [DocumentCollaborativeEvents["make-private"].client]: {
+      [COLLABORATIVE_EVENT_MAP["make-private"].client]: {
         execute: (shouldSync?: boolean) => page.makePrivate({ shouldSync }),
         errorMessage: "Page could not be made private. Please try again later.",
       },
@@ -66,7 +82,9 @@ export const useCollaborativePageActions = (props: Props) => {
   const executeCollaborativeAction = useCallback(
     async (event: CollaborativeActionEvent) => {
       const isPerformedByCurrentUser = event.type === "sendMessageToServer";
-      const clientAction = isPerformedByCurrentUser ? DocumentCollaborativeEvents[event.message].client : event.message;
+      const clientAction = isPerformedByCurrentUser
+        ? COLLABORATIVE_EVENT_MAP[event.message as keyof typeof COLLABORATIVE_EVENT_MAP].client
+        : event.message;
       const actionDetails = actionHandlerMap[clientAction];
       try {
         await actionDetails.execute(isPerformedByCurrentUser, isPerformedByCurrentUser ? event?.recursive : undefined);

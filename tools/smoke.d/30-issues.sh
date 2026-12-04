@@ -41,3 +41,42 @@ call DELETE "/api/workspaces/$SLUG/projects/$PROJECT/issues/$ISSUE/archive/"
 call GET "/api/workspaces/$SLUG/projects/$PROJECT/issues/$ISSUE/"
 call DELETE "/api/workspaces/$SLUG/projects/$PROJECT/issues/$ISSUE/"
 call DELETE "/api/workspaces/$SLUG/projects/$PROJECT/bulk-delete-issues/" "{\"issue_ids\":[\"$RELATED\"]}"
+
+# Plane #10429: restricted guest gets 403 on list/create/delete reactions for foreign issues
+DB_ISSUES=${DATABASE_URL:-postgres://localhost/saturn}
+call POST "/api/workspaces/$SLUG/projects/$PROJECT/issues/" '{"name":"Guest reaction target"}'
+REACT_ISSUE=$(field '.id')
+call POST "/api/workspaces/$SLUG/projects/$PROJECT/issues/$REACT_ISSUE/reactions/" '{"reaction":"1f44d"}'
+GUEST_REACT_EMAIL="guest-react-$RANDOM-$RANDOM@example.com"
+WS_REACT_ID=$(psql "$DB_ISSUES" -Atc "SELECT workspace_id FROM projects WHERE id='$PROJECT'")
+GUEST_REACT_TOK="guest-react-tok-$RANDOM-$RANDOM"
+GUEST_REACT_UID=$(psql "$DB_ISSUES" -At -v ON_ERROR_STOP=1 -v email="$GUEST_REACT_EMAIL" -v admin="$EMAIL" -v ws="$WS_REACT_ID" -v pid="$PROJECT" -v tok="$GUEST_REACT_TOK" <<< "
+  WITH u AS (
+    INSERT INTO users (id, email, username, password, display_name, token, is_active, last_login_medium, token_updated_at)
+    SELECT gen_random_uuid(), :'email', gen_random_uuid()::text, password, 'GuestReact', gen_random_uuid()::text, true, 'email', now()
+    FROM users WHERE email = :'admin' RETURNING id
+  ),
+  wm AS (
+    INSERT INTO workspace_members (id, workspace_id, member_id, role, is_active, created_at, updated_at)
+    SELECT gen_random_uuid(), :'ws', u.id, 5, true, now(), now() FROM u
+  ),
+  pm AS (
+    INSERT INTO project_members (id, workspace_id, project_id, member_id, role, is_active, sort_order, created_at, updated_at)
+    SELECT gen_random_uuid(), :'ws', :'pid', u.id, 5, true, 65535, now(), now() FROM u
+  ),
+  at AS (
+    INSERT INTO api_tokens (id, token, label, user_type, user_id, workspace_id, is_active, created_at, updated_at)
+    SELECT gen_random_uuid(), :'tok', 'guest-react', 0, u.id, :'ws', true, now(), now() FROM u
+  )
+  SELECT id FROM u
+" | head -1)
+psql "$DB_ISSUES" -X -q -c "UPDATE projects SET guest_view_all_features = false WHERE id = '$PROJECT'"
+code=$(curl -s -H "X-Api-Key: $GUEST_REACT_TOK" -o /dev/null -w '%{http_code}' "$BASE/api/workspaces/$SLUG/projects/$PROJECT/issues/$REACT_ISSUE/reactions/")
+[[ "$code" == 403 ]] || { echo "✖ guest GET foreign reaction -> $code (expected 403)" >&2; exit 1; }
+code=$(curl -s -H "X-Api-Key: $GUEST_REACT_TOK" -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"reaction":"1f44d"}' "$BASE/api/workspaces/$SLUG/projects/$PROJECT/issues/$REACT_ISSUE/reactions/")
+[[ "$code" == 403 ]] || { echo "✖ guest POST foreign reaction -> $code (expected 403)" >&2; exit 1; }
+code=$(curl -s -H "X-Api-Key: $GUEST_REACT_TOK" -o /dev/null -w '%{http_code}' -X DELETE "$BASE/api/workspaces/$SLUG/projects/$PROJECT/issues/$REACT_ISSUE/reactions/1f44d/")
+[[ "$code" == 403 ]] || { echo "✖ guest DELETE foreign reaction -> $code (expected 403)" >&2; exit 1; }
+call DELETE "/api/workspaces/$SLUG/projects/$PROJECT/issues/$REACT_ISSUE/"
+psql "$DB_ISSUES" -Atc "DELETE FROM api_tokens WHERE user_id='$GUEST_REACT_UID'; DELETE FROM project_members WHERE member_id='$GUEST_REACT_UID'; DELETE FROM workspace_members WHERE member_id='$GUEST_REACT_UID'; DELETE FROM profiles WHERE user_id='$GUEST_REACT_UID'; DELETE FROM user_notification_preferences WHERE user_id='$GUEST_REACT_UID'; DELETE FROM users WHERE id='$GUEST_REACT_UID'" >/dev/null
+echo "✔ Plane #10429: restricted guest issue reactions return 403 on list/create/delete"

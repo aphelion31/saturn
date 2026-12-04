@@ -118,28 +118,58 @@ fn rate_limit_max() -> Option<f64> {
     }
 }
 
+fn num_proxies() -> usize {
+    let raw = std::env::var("NUM_PROXIES").unwrap_or_default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return 1;
+    }
+    if trimmed.len() <= 3
+        && trimmed.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = trimmed.parse::<usize>()
+    {
+        return n;
+    }
+    tracing::warn!(value = %trimmed, "ignoring invalid NUM_PROXIES; defaulting to 1");
+    1
+}
+
 /// Rate-limit key. The TCP peer address (set by `web::peer_header`, never client supplied), unless
-/// `TRUST_PROXY=1` says a reverse proxy sets `X-Forwarded-For` (then its first hop). Without that
-/// opt-in clients could rotate the header to dodge the limit.
-fn client_ip(headers: &HeaderMap) -> String {
+/// `TRUST_PROXY=1` says reverse proxies append to `X-Forwarded-For` (then the entry `num_proxies`
+/// hops from the right, defaulting to `1` so client-supplied leading entries share a bucket).
+fn client_ip_with(headers: &HeaderMap, trust_proxy: bool, num_proxies: usize) -> String {
     let peer = headers
         .get(crate::web::PEER_HEADER)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let forwarded = || {
-        headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .or_else(|| headers.get("x-real-ip").and_then(|v| v.to_str().ok()))
-            .map(|v| v.trim().to_string())
-    };
+    if !trust_proxy || num_proxies == 0 {
+        return peer.unwrap_or_else(|| "unknown".into());
+    }
+    let forwarded = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| {
+            let addrs: Vec<&str> = v.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+            if addrs.is_empty() {
+                None
+            } else {
+                Some(addrs[addrs.len().saturating_sub(num_proxies)].to_string())
+            }
+        })
+        .or_else(|| {
+            headers
+                .get("x-real-ip")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    forwarded.or(peer).unwrap_or_else(|| "unknown".into())
+}
+
+fn client_ip(headers: &HeaderMap) -> String {
     let trust = matches!(std::env::var("TRUST_PROXY").as_deref(), Ok("1" | "true"));
-    trust
-        .then(forwarded)
-        .flatten()
-        .or(peer)
-        .unwrap_or_else(|| "unknown".into())
+    client_ip_with(headers, trust, num_proxies())
 }
 
 fn check_rate_limit(headers: &HeaderMap, scope: &str) -> bool {
@@ -1605,5 +1635,29 @@ mod tests {
         let now = Instant::now();
         assert!(check_rate_limit_with_cap(&buckets, &h, "reset-password", 1.0, now));
         assert!(!check_rate_limit_with_cap(&buckets, &h, "reset-password", 1.0, now));
+    }
+
+    #[test]
+    fn client_ip_respects_num_proxies_and_blocks_spoofed_xff() {
+        let mut h1 = HeaderMap::new();
+        h1.insert(crate::web::PEER_HEADER, "10.0.0.5".parse().unwrap());
+        h1.insert("x-forwarded-for", "198.51.100.1, 203.0.113.9".parse().unwrap());
+
+        let mut h2 = HeaderMap::new();
+        h2.insert(crate::web::PEER_HEADER, "10.0.0.5".parse().unwrap());
+        h2.insert("x-forwarded-for", "198.51.100.2, 203.0.113.9".parse().unwrap());
+
+        assert_eq!(client_ip_with(&h1, true, 1), "203.0.113.9");
+        assert_eq!(client_ip_with(&h2, true, 1), "203.0.113.9");
+        assert_eq!(client_ip_with(&h1, true, 0), "10.0.0.5");
+        assert_eq!(client_ip_with(&h1, false, 1), "10.0.0.5");
+
+        let mut h3 = HeaderMap::new();
+        h3.insert(crate::web::PEER_HEADER, "10.0.0.5".parse().unwrap());
+        h3.insert(
+            "x-forwarded-for",
+            "198.51.100.1, 203.0.113.9, 10.0.0.5".parse().unwrap(),
+        );
+        assert_eq!(client_ip_with(&h3, true, 2), "203.0.113.9");
     }
 }

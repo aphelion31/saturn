@@ -20,6 +20,12 @@ call GET "/api/workspaces/$SLUG/user-properties/"
 call PATCH "/api/workspaces/$SLUG/user-properties/" '{"navigation_project_limit":10}'
 call GET /api/users/last-visited-workspace/
 call GET "/api/workspaces/$SLUG/invitations/"
+# Plane #10371: malformed invite payloads return 400
+for bad_inv in '{"emails":"a@b.com"}' '{"emails":["a@b.com"]}' '{"emails":[{"email":"a@b.com","role":"²"}]}' '{"emails":[{"email":"a@b.com","role":"bad"}]}'; do
+  code=$(curl -s -b "$jar" -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d "$bad_inv" "$BASE/api/workspaces/$SLUG/invitations/")
+  [[ "$code" == 400 ]] || { echo "✖ malformed invite ($bad_inv) -> $code (expected 400)" >&2; exit 1; }
+done
+echo "✔ Plane #10371: malformed invite payloads return 400"
 call POST "/api/workspaces/$SLUG/invitations/" '{"emails":[{"email":"smoke-'$RANDOM'@example.com","role":5}]}'
 # Plane #9660: another account cannot accept the invitation.
 INVITE=$(psql "${DATABASE_URL:-postgres://localhost/saturn}" -Atc "select i.id || ':' || i.token from workspace_member_invites i join workspaces w on w.id=i.workspace_id where w.slug='$SLUG' and i.deleted_at is null order by i.created_at desc limit 1")

@@ -43,25 +43,43 @@ if [[ -n "${PUB_ISSUE:-}" ]]; then
   psql "$DB" -X -q -c "UPDATE deploy_boards SET is_votes_enabled=true WHERE anchor='$ANCHOR'"
   call POST "/api/public/anchor/$ANCHOR/issues/$PUB_ISSUE/votes/" '{"vote":1}'
   call GET "/api/public/anchor/$ANCHOR/issues/$PUB_ISSUE/votes/"
+  jq -e 'length > 0 and all(.[]; has("actor_details") and (.actor_details | has("id")))' <<<"$body" >/dev/null \
+    || { echo "✖ Plane #10449: public vote list missing actor_details: $body" >&2; exit 1; }
   call DELETE "/api/public/anchor/$ANCHOR/issues/$PUB_ISSUE/votes/"
-  echo "✔ Plane #9506: public board voting respects is_votes_enabled"
+  # Draft issue votes stay hidden even when queried by public anchor
+  call POST "/api/workspaces/$SLUG/projects/$PROJECT/issues/" '{"name":"Public Draft Vote"}'
+  DRAFT_VOTE_ISSUE=$(field '.id')
+  call POST "/api/public/anchor/$ANCHOR/issues/$DRAFT_VOTE_ISSUE/votes/" '{"vote":1}'
+  psql "$DB" -X -q -c "UPDATE issues SET is_draft = true WHERE id = '$DRAFT_VOTE_ISSUE'"
+  call GET "/api/public/anchor/$ANCHOR/issues/$DRAFT_VOTE_ISSUE/votes/"
+  [[ "$body" == "[]" ]] || { echo "✖ Plane #10449: draft issue votes leaked: $body" >&2; exit 1; }
+  psql "$DB" -X -q -c "UPDATE issues SET deleted_at = now() WHERE id = '$DRAFT_VOTE_ISSUE'"
+  echo "✔ Plane #9506/#10449: public board voting respects is_votes_enabled, scope, and actor_details"
 fi
+
+# Plane #10449/#10428: non-project deploy boards do not expose project members, votes, or assets
+PAGE_ANCHOR=$(psql "$DB" -X -q -Atc "INSERT INTO deploy_boards (anchor, entity_name, entity_identifier, is_comments_enabled, is_reactions_enabled, is_votes_enabled, is_activity_enabled, is_disabled, view_props, project_id, workspace_id) SELECT replace(gen_random_uuid()::text,'-',''), 'page', gen_random_uuid(), true, true, true, true, false, '{}'::jsonb, id, workspace_id FROM projects WHERE id='$PROJECT' RETURNING anchor")
+for ppath in "project-members/" "settings/"; do
+  code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/public/anchor/$PAGE_ANCHOR/$ppath")
+  [[ "$code" == 404 ]] || { echo "✖ non-project board $ppath -> $code (expected 404)" >&2; exit 1; }
+done
+psql "$DB" -X -q -c "DELETE FROM deploy_boards WHERE anchor='$PAGE_ANCHOR'"
 
 # Published project boards
 call GET "/api/public/workspaces/$SLUG/project-boards/"
 jq -e --arg pid "$PROJECT" 'any(.[]; .id == $pid)' <<<"$body" >/dev/null
 echo "✔ workspace published project boards listed"
 
-# Public assets: upload slot, upload, mark uploaded, download, bulk bind, delete, restore
+# Public assets: upload slot, upload, mark uploaded, download requires published EXTERNAL comment/issue binding (Plane #10428)
 call POST "/api/public/assets/v2/anchor/$ANCHOR/" '{"name":"comment_pub.png","type":"image/png","size":100,"entity_type":"COMMENT_DESCRIPTION"}'
 PUB_ASSET_ID=$(field '.asset_id')
 PUB_TOKEN=$(field '.upload_data.fields.token')
 code=$(curl -s -o /dev/null -w '%{http_code}' -F "token=$PUB_TOKEN" -F "file=@-;filename=comment_pub.png" "$BASE/api/assets/v2/upload/$PUB_ASSET_ID/" <<< "public image data")
 [[ "$code" == 204 ]] || { echo "✖ public upload -> $code" >&2; exit 1; }
 call PATCH "/api/public/assets/v2/anchor/$ANCHOR/$PUB_ASSET_ID/" '{}'
-got=$(curl -s "$BASE/api/public/assets/v2/anchor/$ANCHOR/$PUB_ASSET_ID/")
-[[ "$got" == "public image data" ]] || { echo "✖ public download returned: $got" >&2; exit 1; }
-echo "✔ public asset download roundtrip -> 200"
+unbound_code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/public/assets/v2/anchor/$ANCHOR/$PUB_ASSET_ID/")
+[[ "$unbound_code" == 404 ]] || { echo "✖ unbound public asset download -> $unbound_code (expected 404)" >&2; exit 1; }
+echo "✔ Plane #10428: unbound public COMMENT_DESCRIPTION asset rejected -> 404"
 
 # Plane #10099: public Space asset writes scoped to the uploader. A second user (same password hash as the
 # smoke admin) is created here so the check does not depend on how the database was seeded.
@@ -109,6 +127,22 @@ echo "✔ Plane #10099: public Space asset writes scoped to uploader"
 if [[ -n "${PUB_COMMENT_ID:-}" ]]; then
   call POST "/api/public/assets/v2/anchor/$ANCHOR/$PUB_COMMENT_ID/bulk/" "{\"asset_ids\":[\"$PUB_ASSET_ID\"]}"
   echo "✔ public asset bulk bind -> 204"
+  got=$(curl -s "$BASE/api/public/assets/v2/anchor/$ANCHOR/$PUB_ASSET_ID/")
+  [[ "$got" == "public image data" ]] || { echo "✖ bound public asset download returned: $got" >&2; exit 1; }
+  echo "✔ public asset download roundtrip -> 200"
+  # INTERNAL comment asset stays hidden (404) through the public anchor endpoint
+  call POST "/api/workspaces/$SLUG/projects/$PROJECT/issues/$PUB_ISSUE/comments/" '{"comment_html":"<p>internal</p>","access":"INTERNAL"}'
+  INT_COMMENT_ID=$(field '.id')
+  call POST "/api/assets/v2/workspaces/$SLUG/projects/$PROJECT/" "{\"name\":\"int.png\",\"type\":\"image/png\",\"size\":5,\"entity_type\":\"COMMENT_DESCRIPTION\",\"entity_identifier\":\"$INT_COMMENT_ID\"}"
+  INT_ASSET_ID=$(field '.asset_id')
+  INT_TOK=$(field '.upload_data.fields.token')
+  curl -s -o /dev/null -F "token=$INT_TOK" -F "file=@-;filename=int.png" "$BASE/api/assets/v2/upload/$INT_ASSET_ID/" <<< "int"
+  call PATCH "/api/assets/v2/workspaces/$SLUG/projects/$PROJECT/$INT_ASSET_ID/" '{}'
+  int_code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/public/assets/v2/anchor/$ANCHOR/$INT_ASSET_ID/")
+  [[ "$int_code" == 404 ]] || { echo "✖ INTERNAL comment asset leaked on public anchor -> $int_code" >&2; exit 1; }
+  call DELETE "/api/assets/v2/workspaces/$SLUG/projects/$PROJECT/$INT_ASSET_ID/"
+  call DELETE "/api/workspaces/$SLUG/projects/$PROJECT/issues/$PUB_ISSUE/comments/$INT_COMMENT_ID/"
+  echo "✔ Plane #10428: INTERNAL comment asset hidden -> 404"
 fi
 
 call DELETE "/api/public/assets/v2/anchor/$ANCHOR/$PUB_ASSET_ID/"

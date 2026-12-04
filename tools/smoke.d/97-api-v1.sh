@@ -78,3 +78,41 @@ c=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "X-Api-Key: $V1_TOKEN" -H 
 call_v1 GET "/api/v1/workspaces/$SLUG/projects/$PROJECT/members/"
 MEMBER_PK=$(field '.[0].id')
 call_v1 GET "/api/v1/workspaces/$SLUG/projects/$PROJECT/members/$MEMBER_PK/"
+
+# Plane #10424: workspace guests see own email only, never other members' emails in v1 endpoints
+DB_V1=${DATABASE_URL:-postgres://localhost/saturn}
+V1_WS_ID=$(psql "$DB_V1" -Atc "SELECT id FROM workspaces WHERE slug='$SLUG'")
+V1_GUEST_EMAIL="v1-guest-$RANDOM-$RANDOM@example.com"
+V1_GUEST_TOK="v1-guest-tok-$RANDOM-$RANDOM"
+V1_GUEST_UID=$(psql "$DB_V1" -At -v ON_ERROR_STOP=1 -v email="$V1_GUEST_EMAIL" -v admin="$EMAIL" -v ws="$V1_WS_ID" -v pid="$PROJECT" -v tok="$V1_GUEST_TOK" <<< "
+  WITH u AS (
+    INSERT INTO users (id, email, username, password, display_name, token, is_active, last_login_medium, token_updated_at)
+    SELECT gen_random_uuid(), :'email', gen_random_uuid()::text, password, 'V1Guest', gen_random_uuid()::text, true, 'email', now()
+    FROM users WHERE email = :'admin' RETURNING id
+  ),
+  wm AS (
+    INSERT INTO workspace_members (id, workspace_id, member_id, role, is_active, created_at, updated_at)
+    SELECT gen_random_uuid(), :'ws', u.id, 5, true, now(), now() FROM u
+  ),
+  pm AS (
+    INSERT INTO project_members (id, workspace_id, project_id, member_id, role, is_active, sort_order, created_at, updated_at)
+    SELECT gen_random_uuid(), :'ws', :'pid', u.id, 5, true, 65535, now(), now() FROM u
+  ),
+  at AS (
+    INSERT INTO api_tokens (id, token, label, user_type, user_id, workspace_id, is_active, created_at, updated_at)
+    SELECT gen_random_uuid(), :'tok', 'guest-v1', 0, u.id, :'ws', true, now(), now() FROM u
+  )
+  SELECT id FROM u
+" | head -1)
+v1_ml=$(curl -sf -H "X-Api-Key: $V1_GUEST_TOK" "$BASE/api/v1/workspaces/$SLUG/members-lite/")
+jq -e --arg ge "$V1_GUEST_EMAIL" --arg gid "$V1_GUEST_UID" '
+  (.results | map(select(.id == $gid)) | .[0].email == $ge)
+  and (.results | map(select(.id != $gid)) | all(.[]; has("email") | not))
+' <<<"$v1_ml" >/dev/null || { echo "✖ Plane #10424: v1 members-lite leaked email to guest: $v1_ml" >&2; exit 1; }
+v1_pm=$(curl -sf -H "X-Api-Key: $V1_GUEST_TOK" "$BASE/api/v1/workspaces/$SLUG/projects/$PROJECT/members/")
+jq -e --arg ge "$V1_GUEST_EMAIL" --arg gid "$V1_GUEST_UID" '
+  (map(select(.id == $gid)) | .[0].email == $ge)
+  and (map(select(.id != $gid)) | all(.[]; has("email") | not))
+' <<<"$v1_pm" >/dev/null || { echo "✖ Plane #10424: v1 project members leaked email to guest: $v1_pm" >&2; exit 1; }
+psql "$DB_V1" -Atc "DELETE FROM api_tokens WHERE user_id='$V1_GUEST_UID'; DELETE FROM project_members WHERE member_id='$V1_GUEST_UID'; DELETE FROM workspace_members WHERE member_id='$V1_GUEST_UID'; DELETE FROM profiles WHERE user_id='$V1_GUEST_UID'; DELETE FROM user_notification_preferences WHERE user_id='$V1_GUEST_UID'; DELETE FROM users WHERE id='$V1_GUEST_UID'" >/dev/null
+echo "✔ Plane #10424: v1 member endpoints hide other users' emails from workspace guests"

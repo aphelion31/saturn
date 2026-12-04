@@ -1960,12 +1960,15 @@ async fn v1_workspace_members_lite(
 ) -> ApiResult {
     let ws = require_workspace(&st.db, &user, &slug).await?;
     let rows: Vec<Value> = sqlx::query_scalar(&format!(
-        "SELECT {MEMBER_LITE_JSON} FROM workspace_members m
+        "SELECT CASE WHEN $2 OR u.id = $3 THEN {MEMBER_LITE_JSON} ELSE {MEMBER_LITE_NO_EMAIL_JSON} END
+         FROM workspace_members m
          JOIN users u ON u.id = m.member_id
          WHERE m.workspace_id = $1 AND m.deleted_at IS NULL
          ORDER BY m.created_at, m.id"
     ))
     .bind(ws.workspace_id)
+    .bind(ws.role > GUEST)
+    .bind(user.id)
     .fetch_all(&st.db)
     .await?;
     paginate(rows, &q)
@@ -2029,19 +2032,17 @@ async fn v1_project_members(
 ) -> ApiResult {
     let p = require_project(&st.db, &user, &slug, pid).await?;
     p.require(&[ADMIN, MEMBER, GUEST])?;
-    let cols = if p.ws.role > GUEST {
-        USER_JSON
-    } else {
-        USER_NO_EMAIL_JSON
-    };
     let rows: Vec<Value> = sqlx::query_scalar(&format!(
-        "SELECT {cols} FROM project_members pm
+        "SELECT CASE WHEN $3 OR u.id = $4 THEN {USER_JSON} ELSE {USER_NO_EMAIL_JSON} END
+         FROM project_members pm
          JOIN users u ON u.id = pm.member_id
          WHERE pm.project_id = $1 AND pm.workspace_id = $2 AND pm.is_active AND pm.deleted_at IS NULL
          ORDER BY pm.created_at, pm.id"
     ))
     .bind(pid)
     .bind(p.workspace_id())
+    .bind(p.ws.role > GUEST)
+    .bind(user.id)
     .fetch_all(&st.db)
     .await?;
     Ok(Json(Value::Array(rows)))
@@ -2111,19 +2112,17 @@ async fn v1_project_members_lite(
 ) -> ApiResult {
     let p = require_project(&st.db, &user, &slug, pid).await?;
     p.require(&[ADMIN, MEMBER, GUEST])?;
-    let cols = if p.ws.role > GUEST {
-        MEMBER_LITE_JSON
-    } else {
-        MEMBER_LITE_NO_EMAIL_JSON
-    };
     let rows: Vec<Value> = sqlx::query_scalar(&format!(
-        "SELECT {cols} FROM project_members m
+        "SELECT CASE WHEN $3 OR u.id = $4 THEN {MEMBER_LITE_JSON} ELSE {MEMBER_LITE_NO_EMAIL_JSON} END
+         FROM project_members m
          JOIN users u ON u.id = m.member_id
          WHERE m.project_id = $1 AND m.workspace_id = $2 AND m.deleted_at IS NULL
          ORDER BY m.created_at, m.id"
     ))
     .bind(pid)
     .bind(p.workspace_id())
+    .bind(p.ws.role > GUEST)
+    .bind(user.id)
     .fetch_all(&st.db)
     .await?;
     paginate(rows, &q)
@@ -2136,20 +2135,18 @@ async fn v1_project_member(
 ) -> ApiResult {
     let p = require_project(&st.db, &user, &slug, pid).await?;
     p.require(&[ADMIN, MEMBER, GUEST])?;
-    let cols = if p.ws.role > GUEST {
-        USER_JSON
-    } else {
-        USER_NO_EMAIL_JSON
-    };
     json_row(
         sqlx::query_scalar(&format!(
-            "SELECT {cols} FROM project_members pm
+            "SELECT CASE WHEN $4 OR u.id = $5 THEN {USER_JSON} ELSE {USER_NO_EMAIL_JSON} END
+             FROM project_members pm
              JOIN users u ON u.id = pm.member_id
              WHERE (pm.id = $1 OR pm.member_id = $1) AND pm.project_id = $2 AND pm.workspace_id = $3 AND pm.deleted_at IS NULL"
         ))
         .bind(pk)
         .bind(pid)
-        .bind(p.workspace_id()),
+        .bind(p.workspace_id())
+        .bind(p.ws.role > GUEST)
+        .bind(user.id),
         &st.db,
     )
     .await

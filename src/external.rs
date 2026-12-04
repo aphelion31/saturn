@@ -50,6 +50,34 @@ type Q = HashMap<String, String>;
 // 1. Unsplash Proxy
 // ============================================================================
 
+fn unsplash_http() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(10))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .user_agent("saturn")
+            .build()
+            .expect("unsplash http client")
+    })
+}
+
+fn unsplash_request_parts<'a>(
+    query: &'a str,
+    page: &'a str,
+    per_page: &'a str,
+) -> (&'static str, Vec<(&'static str, &'a str)>) {
+    let mut params = vec![("page", page), ("per_page", per_page)];
+    let url = if !query.is_empty() {
+        params.push(("query", query));
+        "https://api.unsplash.com/search/photos/"
+    } else {
+        "https://api.unsplash.com/photos/"
+    };
+    (url, params)
+}
+
 async fn unsplash_proxy(State(st): State<AppState>, _user: CurrentUser, Query(q): Query<Q>) -> ApiResult<Response> {
     let key = crate::outbound::config(&st, "UNSPLASH_ACCESS_KEY", "").await;
     if key.is_empty() {
@@ -59,26 +87,12 @@ async fn unsplash_proxy(State(st): State<AppState>, _user: CurrentUser, Query(q)
     let query = q.get("query").map(String::as_str).unwrap_or("");
     let page = q.get("page").map(String::as_str).unwrap_or("1");
     let per_page = q.get("per_page").map(String::as_str).unwrap_or("20");
+    let (url, params) = unsplash_request_parts(query, page, per_page);
 
     // Key goes in the Authorization header (Unsplash accepts `Client-ID`), never in a URL that could be logged.
-    let url = if !query.is_empty() {
-        format!(
-            "https://api.unsplash.com/search/photos/?query={}&page={}&per_page={}",
-            urlencoding::encode(query),
-            urlencoding::encode(page),
-            urlencoding::encode(per_page),
-        )
-    } else {
-        format!(
-            "https://api.unsplash.com/photos/?page={}&per_page={}",
-            urlencoding::encode(page),
-            urlencoding::encode(per_page),
-        )
-    };
-
-    let client = crate::outbound::http();
-    let resp = match client
-        .get(&url)
+    let resp = match unsplash_http()
+        .get(url)
+        .query(&params)
         .header(header::AUTHORIZATION, format!("Client-ID {key}"))
         .header("Content-Type", "application/json")
         .send()
@@ -89,23 +103,29 @@ async fn unsplash_proxy(State(st): State<AppState>, _user: CurrentUser, Query(q)
             tracing::warn!("unsplash request failed: {}", e.without_url());
             return Ok((
                 StatusCode::BAD_GATEWAY,
-                Json(json!({"error": "Failed to connect to Unsplash"})),
+                Json(json!({"error": "Could not reach Unsplash"})),
             )
                 .into_response());
         }
     };
 
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::OK);
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|_| ApiError::bad("Failed to read Unsplash response"))?;
+    let Ok(bytes) = resp.bytes().await else {
+        return Ok((
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": "Could not reach Unsplash"})),
+        )
+            .into_response());
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return Ok((
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": "Could not reach Unsplash"})),
+        )
+            .into_response());
+    };
 
-    let mut res = Body::from(bytes).into_response();
-    *res.status_mut() = status;
-    res.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    Ok(res)
+    Ok((status, Json(val)).into_response())
 }
 
 // Simple percent-encoding helper without external dependency
@@ -1260,6 +1280,18 @@ mod tests {
     fn url_encoding() {
         assert_eq!(urlencoding::encode("hello world"), "hello+world");
         assert_eq!(urlencoding::encode("a=1&b=2"), "a%3D1%26b%3D2");
+    }
+
+    #[test]
+    fn unsplash_encodes_query_without_param_injection() {
+        let (base_url, params) = unsplash_request_parts("cats&client_id=other", "2", "5");
+        assert_eq!(base_url, "https://api.unsplash.com/search/photos/");
+        let req = unsplash_http().get(base_url).query(&params).build().unwrap();
+        let pairs: HashMap<String, String> = req.url().query_pairs().into_owned().collect();
+        assert_eq!(pairs.get("query").map(String::as_str), Some("cats&client_id=other"));
+        assert_eq!(pairs.get("page").map(String::as_str), Some("2"));
+        assert_eq!(pairs.get("per_page").map(String::as_str), Some("5"));
+        assert!(!pairs.contains_key("client_id"));
     }
 
     #[test]

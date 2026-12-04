@@ -221,6 +221,10 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("SECRET_KEY not set, using an insecure development key");
         "saturn-insecure-dev-key".into()
     });
+    let live_server_secret_key = std::env::var("LIVE_SERVER_SECRET_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let cfg = Config {
         cookie_secure: web_url.starts_with("https://"),
         web_url,
@@ -228,6 +232,7 @@ async fn main() -> anyhow::Result<()> {
         web_dir: env("WEB_DIR", "web/apps").into(),
         storage_dir: env("STORAGE_DIR", "storage").into(),
         file_size_limit: env("FILE_SIZE_LIMIT", "5242880").parse()?,
+        live_server_secret_key,
     };
     let state = AppState { db, cfg: Arc::new(cfg) };
 

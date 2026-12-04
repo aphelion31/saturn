@@ -10,15 +10,42 @@ call GET /ready
 call GET /live/health
 [[ "$(field '.status')" == "OK" ]] || { echo "✖ /live/health status != OK" >&2; exit 1; }
 
-call POST /live/convert-document '{"description_html":"<p>Hello <strong>live</strong></p>","variant":"document"}'
+LIVE_SECRET=${LIVE_SERVER_SECRET_KEY:-smoke-live-secret}
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"description_html":"<p>Hello</p>","variant":"document"}' "$BASE/live/convert-document")
+[[ "$code" == 401 ]] || { echo "✖ unauthenticated convert-document -> $code (expected 401)" >&2; exit 1; }
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -H 'live-server-secret-key: wrong-key' -d '{"description_html":"<p>Hello</p>","variant":"document"}' "$BASE/live/convert-document")
+[[ "$code" == 401 ]] || { echo "✖ bad secret convert-document -> $code (expected 401)" >&2; exit 1; }
+
+out=$(curl -s -X POST -H 'content-type: application/json' -H "live-server-secret-key: $LIVE_SECRET" -d '{"description_html":"<p>Hello <strong>live</strong></p>","variant":"document"}' -w '\n%{http_code}' "$BASE/live/convert-document")
+code=${out##*$'\n'}; body=${out%$'\n'*}
+[[ "$code" == 200 ]] || { echo "✖ convert-document -> $code $body" >&2; exit 1; }
 [[ "$(field '.description_json.type')" == "doc" ]] || { echo "✖ convert-document json invalid" >&2; exit 1; }
 [[ -n "$(field '.description_binary')" ]] || { echo "✖ convert-document binary empty" >&2; exit 1; }
 
-code=$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" -X POST -H 'content-type: application/json' -d '{"description_html":"   ","variant":"document"}' "$BASE/live/convert-document")
+code=$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" -X POST -H 'content-type: application/json' -H "live-server-secret-key: $LIVE_SECRET" -d '{"description_html":"   ","variant":"document"}' "$BASE/live/convert-document")
 [[ "$code" == 400 ]] || { echo "✖ convert-document empty html -> $code (expected 400)" >&2; exit 1; }
 
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"pageId":"00000000-0000-0000-0000-000000000001","workspaceSlug":"'"$SLUG"'"}' "$BASE/live/pdf-export")
 [[ "$code" == 401 ]] || { echo "✖ anonymous pdf-export -> $code (expected 401)" >&2; exit 1; }
+
+# Non-member signed-in user receives 403 on pdf-export (Plane #10441)
+NONMEM_EMAIL="live-nonmem-$RANDOM-$RANDOM@example.com"
+NONMEM_TOK="live-nonmem-tok-$RANDOM-$RANDOM"
+NONMEM_UID=$(psql "${DATABASE_URL:-postgres://localhost/saturn}" -At -v ON_ERROR_STOP=1 -v email="$NONMEM_EMAIL" -v admin="$EMAIL" -v tok="$NONMEM_TOK" <<< "
+  WITH u AS (
+    INSERT INTO users (id, email, username, password, display_name, token, is_active, last_login_medium, token_updated_at)
+    SELECT gen_random_uuid(), :'email', gen_random_uuid()::text, password, 'NonMember', gen_random_uuid()::text, true, 'email', now()
+    FROM users WHERE email = :'admin' RETURNING id
+  ),
+  at AS (
+    INSERT INTO api_tokens (id, token, label, user_type, user_id, is_active, created_at, updated_at)
+    SELECT gen_random_uuid(), :'tok', 'live-nonmem', 0, u.id, true, now(), now() FROM u
+  )
+  SELECT id FROM u
+" | head -1)
+code=$(curl -s -H "X-Api-Key: $NONMEM_TOK" -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"pageId":"00000000-0000-0000-0000-000000000001","workspaceSlug":"'"$SLUG"'"}' "$BASE/live/pdf-export")
+psql "${DATABASE_URL:-postgres://localhost/saturn}" -Atc "DELETE FROM api_tokens WHERE user_id = '$NONMEM_UID'; DELETE FROM profiles WHERE user_id = '$NONMEM_UID'; DELETE FROM user_notification_preferences WHERE user_id = '$NONMEM_UID'; DELETE FROM users WHERE id = '$NONMEM_UID'" >/dev/null
+[[ "$code" == 403 ]] || { echo "✖ non-member pdf-export -> $code (expected 403)" >&2; exit 1; }
 
 code=$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" -X POST -H 'content-type: application/json' -d '{"pageId":"00000000-0000-0000-0000-000000000001","workspaceSlug":"../evil"}' "$BASE/live/pdf-export")
 [[ "$code" == 400 ]] || { echo "✖ invalid workspaceSlug pdf-export -> $code (expected 400)" >&2; exit 1; }

@@ -30,8 +30,8 @@ import { CustomErrorComponent } from "./error";
 // fonts
 import "@fontsource-variable/inter";
 import interVariableWoff2 from "@fontsource-variable/inter/files/inter-latin-wght-normal.woff2?url";
-import "@fontsource/material-symbols-rounded";
-import "@fontsource/ibm-plex-mono";
+import "@fontsource/material-symbols-rounded/400.css";
+import "@fontsource/ibm-plex-mono/latin-400.css";
 
 const APP_TITLE = "Saturn | Simple, extensible, open-source project management tool.";
 
