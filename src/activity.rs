@@ -53,9 +53,11 @@ where
     sqlx::query(
         "INSERT INTO issue_activities \
          (issue_id, project_id, workspace_id, actor_id, verb, field, old_value, new_value, \
-          comment, old_identifier, new_identifier, issue_comment_id, attachments, epoch) \
+          comment, old_identifier, new_identifier, issue_comment_id, attachments, epoch, \
+          created_at, updated_at) \
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,ARRAY[]::varchar[], \
-                 COALESCE($13, floor(extract(epoch from now()))::double precision))",
+                 COALESCE($13, floor(extract(epoch from clock_timestamp()))::double precision), \
+                 clock_timestamp(), clock_timestamp())",
     )
     .bind(event.issue_id)
     .bind(event.project_id)
