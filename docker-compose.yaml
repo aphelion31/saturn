@@ -2,6 +2,8 @@ services:
   postgres:
     image: postgres:17-alpine
     restart: unless-stopped
+    init: true
+    mem_limit: 512m
     security_opt:
       - no-new-privileges:true
     environment:
@@ -15,6 +17,11 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - saturn
 
@@ -22,7 +29,8 @@ services:
     build:
       context: .
       dockerfile: docker/axum/Dockerfile
-    image: saturn-axum:${SATURN_VERSION:-1.4.0}
+    image: saturn-axum:${SATURN_VERSION:-1.5.0}
+    pull_policy: build
     depends_on:
       postgres:
         condition: service_healthy
@@ -52,6 +60,8 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    pids_limit: 256
+    mem_limit: 512m
     init: true
     stop_grace_period: 30s
     restart: unless-stopped
@@ -61,6 +71,11 @@ services:
       timeout: 5s
       retries: 3
       start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - saturn
 
@@ -68,7 +83,8 @@ services:
     build:
       context: .
       dockerfile: docker/nginx/Dockerfile
-    image: saturn-nginx:${SATURN_VERSION:-1.4.0}
+    image: saturn-nginx:${SATURN_VERSION:-1.5.0}
+    pull_policy: build
     depends_on:
       axum:
         condition: service_healthy
@@ -82,6 +98,7 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    mem_limit: 64m
     init: true
     restart: unless-stopped
     healthcheck:
@@ -90,6 +107,11 @@ services:
       timeout: 5s
       retries: 3
       start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     networks:
       - saturn
 
