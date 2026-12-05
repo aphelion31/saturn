@@ -12,11 +12,15 @@ RUN ./scripts/build-web.sh
 
 FROM rust:1.98.1-bookworm AS builder
 WORKDIR /app
+ARG CARGO_BUILD_JOBS
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir src && echo 'fn main() {}' > src/main.rs && cargo build --release --locked --bin saturn && rm -rf src
+RUN mkdir src && echo 'fn main() {}' > src/main.rs && \
+    sh -c 'if [ -n "$CARGO_BUILD_JOBS" ]; then CARGO_BUILD_JOBS="$CARGO_BUILD_JOBS" cargo build --release --locked --bin saturn; else cargo build --release --locked --bin saturn; fi' && \
+    rm -rf src
 COPY src src
 COPY migrations migrations
-RUN touch src/main.rs && cargo build --release --locked --bin saturn
+RUN touch src/main.rs && \
+    sh -c 'if [ -n "$CARGO_BUILD_JOBS" ]; then CARGO_BUILD_JOBS="$CARGO_BUILD_JOBS" cargo build --release --locked --bin saturn; else cargo build --release --locked --bin saturn; fi'
 
 FROM debian:bookworm-slim AS runtime
 ENV DEBIAN_FRONTEND=noninteractive
