@@ -141,7 +141,9 @@ async fn relation_list(
     Path((slug, project_id, issue_id)): SubPath,
 ) -> ApiResult {
     let p = visible_item(&st, &user, &slug, project_id, issue_id).await?;
-    let rows: Vec<(String, Uuid, Uuid, Uuid, Uuid)> = sqlx::query_as(
+    let vis_i = crate::workitems::visible_issue_sql("i", "$3");
+    let vis_o = crate::workitems::visible_issue_sql("o", "$3");
+    let rows: Vec<(String, Uuid, Uuid, Uuid, Uuid)> = sqlx::query_as(&format!(
         "SELECT r.relation_type, r.issue_id, r.related_issue_id, i.project_id, o.project_id
          FROM issue_relations r
          JOIN issues i ON i.id = r.issue_id AND i.workspace_id = r.workspace_id
@@ -149,15 +151,12 @@ async fn relation_list(
          WHERE r.workspace_id = $1 AND (r.issue_id = $2 OR r.related_issue_id = $2) AND r.deleted_at IS NULL
            AND i.deleted_at IS NULL AND o.deleted_at IS NULL AND i.archived_at IS NULL AND o.archived_at IS NULL
            AND NOT i.is_draft AND NOT o.is_draft
-           AND EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = i.project_id AND pm.workspace_id = $1 AND pm.member_id = $3 AND pm.is_active AND pm.deleted_at IS NULL)
-           AND EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = o.project_id AND pm.workspace_id = $1 AND pm.member_id = $3 AND pm.is_active AND pm.deleted_at IS NULL)
-           AND (NOT $4 OR (i.created_by_id = $3 AND o.created_by_id = $3))
+           AND {vis_i} AND {vis_o}
          ORDER BY r.created_at, r.id",
-    )
+    ))
     .bind(p.workspace_id())
     .bind(issue_id)
     .bind(user.id)
-    .bind(p.restricted_guest())
     .fetch_all(&st.db)
     .await?;
     let mut out: serde_json::Map<String, Value> = RELATION_KEYS.iter().map(|k| (k.to_string(), json!([]))).collect();
@@ -230,17 +229,18 @@ async fn relation_create(
     }
     let mut tx = st.db.begin().await?;
     let mut out = Vec::new();
+    let vis = crate::workitems::visible_issue_sql("i", "$3");
+    let valid_sql = format!(
+        "SELECT i.id FROM issues i WHERE i.id = $1 AND i.workspace_id = $2 AND {ACTIVE} AND {vis}"
+    );
     for id in ids {
-        // Plane drops ids outside the workspace silently (Issue.issue_objects.filter by workspace).
-        let other: Option<Uuid> = sqlx::query_scalar(&format!(
-            "SELECT i.id FROM issues i WHERE i.id = $1 AND i.workspace_id = $2 AND {ACTIVE} AND (NOT $3 OR i.created_by_id = $4)"
-        ))
-        .bind(id)
-        .bind(p.workspace_id())
-        .bind(p.restricted_guest())
-        .bind(user.id)
-        .fetch_optional(&mut *tx)
-        .await?;
+        // Plane drops ids outside the workspace or hidden from the caller silently.
+        let other: Option<Uuid> = sqlx::query_scalar(&valid_sql)
+            .bind(id)
+            .bind(p.workspace_id())
+            .bind(user.id)
+            .fetch_optional(&mut *tx)
+            .await?;
         let Some(other) = other else { continue };
         let (a, b_id) = if reverse { (other, issue_id) } else { (issue_id, other) };
         let inserted: Option<Uuid> = sqlx::query_scalar(
@@ -290,6 +290,21 @@ async fn relation_remove(
         .ok_or_else(|| ApiError::bad("Invalid related_issue"))?;
 
     let mut tx = st.db.begin().await?;
+    let vis = crate::workitems::visible_issue_sql("i", "$3");
+    let visible: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS(SELECT 1 FROM issues i WHERE i.id = $1 AND i.workspace_id = $2 AND i.deleted_at IS NULL AND {vis})"
+    ))
+    .bind(related_id)
+    .bind(p.workspace_id())
+    .bind(user.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !visible {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            json!({"error": "Issue relation not found"}),
+        ));
+    }
     let row: Option<(String, Uuid)> = sqlx::query_as(
         "UPDATE issue_relations SET deleted_at = now(), updated_at = now(), updated_by_id = $4
          WHERE workspace_id = $1 AND deleted_at IS NULL

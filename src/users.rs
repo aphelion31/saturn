@@ -644,7 +644,7 @@ async fn generate_email_code(State(st): State<AppState>, user: CurrentUser, Json
 }
 
 /// `PATCH /api/users/me/email/` `{email, code}`. Wrong code: 5 tries then the code is deleted. A success
-/// consumes the code, updates the email, unverifies it, ends the session (Plane logs the user out) and
+/// consumes the code, updates the email, marks it verified, atomically ends every session for the user, and
 /// notifies both addresses.
 async fn update_email(
     State(st): State<AppState>,
@@ -703,11 +703,15 @@ async fn update_email(
         }
         Err(e) => return Err(e.into()),
     };
+    // End every session for this user in the same transaction as the email change.
+    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+        .bind(user.id.to_string())
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
 
     let mut headers = HeaderMap::new();
-    if let Some(key) = &user.session_key {
-        session::destroy(&st, key).await?;
+    if user.session_key.is_some() {
         headers.insert(
             header::SET_COOKIE,
             session::set_cookie(&st, session::COOKIE, None, 0).parse().unwrap(),

@@ -121,7 +121,6 @@ inact_code=$(curl -s -b "$other_jar" -o /dev/null -w '%{http_code}' "$BASE/api/p
 psql "$DB" -X -q -c "DELETE FROM project_members WHERE project_id IN ('$PROJECT', '$UNPUB_PROJ') AND member_id=(SELECT id FROM users WHERE email='$other_email'); DELETE FROM workspace_members WHERE workspace_id='$ANCHOR_WS_ID' AND member_id=(SELECT id FROM users WHERE email='$other_email'); DELETE FROM projects WHERE id='$UNPUB_PROJ';"
 echo "✔ Plane #10402: project anchor lookup restricted to active project members"
 
-rm -f "$other_jar"
 echo "✔ Plane #10099: public Space asset writes scoped to uploader"
 
 if [[ -n "${PUB_COMMENT_ID:-}" ]]; then
@@ -153,6 +152,34 @@ echo "✔ public asset delete & restore -> ok"
 # Public intake issues: create, retrieve, patch, delete
 call POST "/api/public/anchor/$ANCHOR/intakes/$INTAKE_ID/intake-issues/" '{"issue":{"name":"Public intake report","priority":"medium"}}'
 PUB_INTAKE_PK=$(field '.bridge_id')
+
+# Plane #10512: intake reads require auth and are limited to author & board intake_id; comments/reactions require board-visible issue
+code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/public/anchor/$ANCHOR/intakes/$INTAKE_ID/intake-issues/")
+[[ "$code" == 401 ]] || { echo "✖ Plane #10512: anon intake list -> $code (expected 401)" >&2; exit 1; }
+code=$(curl -s -b "$jar" -o /dev/null -w '%{http_code}' "$BASE/api/public/anchor/$ANCHOR/intakes/00000000-0000-0000-0000-000000000000/intake-issues/")
+[[ "$code" == 404 ]] || { echo "✖ Plane #10512: foreign intake list -> $code (expected 404)" >&2; exit 1; }
+code=$(curl -s -b "$jar" -o /dev/null -w '%{http_code}' "$BASE/api/public/anchor/$ANCHOR/intakes/00000000-0000-0000-0000-000000000000/intake-issues/$PUB_INTAKE_PK/")
+[[ "$code" == 404 ]] || { echo "✖ Plane #10512: foreign intake retrieve -> $code (expected 404)" >&2; exit 1; }
+other_intake_list=$(curl -fsS -b "$other_jar" "$BASE/api/public/anchor/$ANCHOR/intakes/$INTAKE_ID/intake-issues/")
+[[ "$other_intake_list" == "[]" ]] || { echo "✖ Plane #10512: other user saw intake list: $other_intake_list" >&2; exit 1; }
+code=$(curl -s -b "$other_jar" -o /dev/null -w '%{http_code}' "$BASE/api/public/anchor/$ANCHOR/intakes/$INTAKE_ID/intake-issues/$PUB_INTAKE_PK/")
+[[ "$code" == 404 ]] || { echo "✖ Plane #10512: other user retrieve intake -> $code (expected 404)" >&2; exit 1; }
+
+if [[ -n "${PUB_ISSUE:-}" && -n "${PUB_COMMENT_ID:-}" ]]; then
+  call POST "/api/public/anchor/$ANCHOR/comments/$PUB_COMMENT_ID/reactions/" '{"reaction":"1f44d"}'
+  psql "$DB" -X -q -c "UPDATE issues SET is_draft = true WHERE id = '$PUB_ISSUE'"
+  [[ $(curl -fsS "$BASE/api/public/anchor/$ANCHOR/issues/$PUB_ISSUE/comments/") == "[]" ]] \
+    || { echo "✖ Plane #10512: draft issue comments leaked on board" >&2; exit 1; }
+  [[ $(curl -fsS "$BASE/api/public/anchor/$ANCHOR/comments/$PUB_COMMENT_ID/reactions/") == "[]" ]] \
+    || { echo "✖ Plane #10512: draft issue comment reactions leaked on board" >&2; exit 1; }
+  code=$(curl -s -b "$jar" -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"reaction":"1f600"}' "$BASE/api/public/anchor/$ANCHOR/comments/$PUB_COMMENT_ID/reactions/")
+  [[ "$code" == 404 ]] || { echo "✖ Plane #10512: react to draft comment -> $code (expected 404)" >&2; exit 1; }
+  psql "$DB" -X -q -c "UPDATE issues SET is_draft = false WHERE id = '$PUB_ISSUE'"
+  call DELETE "/api/public/anchor/$ANCHOR/comments/$PUB_COMMENT_ID/reactions/1f44d/"
+fi
+rm -f "$other_jar"
+echo "✔ Plane #10512: public intake ownership & board-visible comment/reaction scope verified"
+
 call GET "/api/public/anchor/$ANCHOR/intakes/$INTAKE_ID/intake-issues/$PUB_INTAKE_PK/"
 [[ "$(field '.bridge_id')" == "$PUB_INTAKE_PK" ]]
 call PATCH "/api/public/anchor/$ANCHOR/intakes/$INTAKE_ID/intake-issues/$PUB_INTAKE_PK/" '{"issue":{"name":"Updated intake report"}}'

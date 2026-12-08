@@ -58,7 +58,16 @@ ua_expect 400 "$(ua_api "$jar" PATCH /api/users/me/email/ "$body_taken")" "taken
 body_wrong=$(jq -nc --arg e "$target_a" '{email:$e,code:"000000"}')
 ua_expect 400 "$(ua_api "$jar" PATCH /api/users/me/email/ "$body_wrong")" "wrong code rejected"
 
-# Success path on the second user: code consumed, email changed, session ended, reuse fails.
+# Success path on the second user: code consumed, email changed, ALL sessions ended atomically, reuse fails.
+# Second session opened for the same user via magic-sign-in (Plane #10510).
+ua_jar_2=$(mktemp)
+curl -s -o /dev/null -H 'content-type: application/json' -d "$(jq -nc --arg e "$ua_email" '{email:$e}')" "$BASE/auth/magic-generate/"
+ua_code_2=$(psql "$DATABASE_URL" -Atqc "SELECT token FROM saturn_magic_codes WHERE key = 'magic_$ua_email'")
+loc2=$(curl -s -o /dev/null -w '%{redirect_url}' -c "$ua_jar_2" -d "email=$ua_email&code=$ua_code_2" "$BASE/auth/magic-sign-in/")
+[[ "$loc2" != *error_code* ]] || { echo "✖ second session sign-in failed: $loc2" >&2; exit 1; }
+ended2_before=$(ua_api "$ua_jar_2" GET /api/users/session/)
+[[ "$ended2_before" == *'"is_authenticated":true'* ]] || { echo "✖ second session not active: $ended2_before" >&2; exit 1; }
+
 new_email="ua-new-$RANDOM@example.com"
 body_new=$(jq -nc --arg e "$new_email" '{email:$e}')
 ua_expect 200 "$(ua_api "$ua_jar" POST /api/users/me/email/generate-code/ "$body_new")" "second user requests code"
@@ -71,8 +80,12 @@ ua_expect 200 "$(ua_api "$ua_jar" PATCH /api/users/me/email/ "$body_ok")" "email
 echo "✔ email stored, code consumed"
 ended=$(ua_api "$ua_jar" GET /api/users/session/)
 [[ "$ended" == '200 {"is_authenticated":false}' ]] || { echo "✖ session not ended: $ended" >&2; exit 1; }
-echo "✔ session ended after email change"
+ended2=$(ua_api "$ua_jar_2" GET /api/users/session/)
+[[ "$ended2" == '200 {"is_authenticated":false}' ]] || { echo "✖ Plane #10510: sibling session not ended: $ended2" >&2; exit 1; }
+[[ "$(psql "$DATABASE_URL" -Atqc "SELECT count(*) FROM sessions WHERE user_id = '$ua_id'")" == 0 ]] \
+  || { echo "✖ Plane #10510: DB session rows remain after email change" >&2; exit 1; }
+echo "✔ Plane #10510: all sessions ended atomically after email change"
 
-rm -f "$ua_jar"
+rm -f "$ua_jar" "$ua_jar_2"
 [[ "$(psql "$DATABASE_URL" -Atqc "SELECT count(*) FROM users WHERE email = 'admin@saturn.dev'")" == 1 ]] || { echo "✖ admin email changed" >&2; exit 1; }
 echo '✔ users accounts/email'

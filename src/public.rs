@@ -488,7 +488,7 @@ async fn comments_list(
     }
     let current_user_id = user.0.map(|u| u.id).unwrap_or(Uuid::nil());
 
-    let rows: Value = sqlx::query_scalar(
+    let rows: Value = sqlx::query_scalar(&format!(
         "SELECT COALESCE(jsonb_agg(jsonb_build_object(
             'id', c.id,
             'comment_html', c.comment_html,
@@ -534,10 +534,11 @@ async fn comments_list(
             ), '[]'::jsonb)
         ) ORDER BY c.created_at), '[]'::jsonb)
         FROM issue_comments c
+        JOIN issues i ON i.id = c.issue_id AND i.project_id = c.project_id AND i.workspace_id = c.workspace_id
         LEFT JOIN users u ON u.id = c.actor_id
         WHERE c.issue_id = $1 AND c.project_id = $2 AND c.workspace_id = $3
-          AND c.access = 'EXTERNAL' AND c.deleted_at IS NULL",
-    )
+          AND c.access = 'EXTERNAL' AND c.deleted_at IS NULL AND {ACTIVE}",
+    ))
     .bind(issue_id)
     .bind(b.project_id)
     .bind(b.workspace_id)
@@ -884,7 +885,7 @@ async fn issue_reactions_list(
         return Ok(Json(json!([])));
     }
 
-    let rows: Value = sqlx::query_scalar(
+    let rows: Value = sqlx::query_scalar(&format!(
         "SELECT COALESCE(jsonb_agg(jsonb_build_object(
             'id', r.id,
             'actor', r.actor_id,
@@ -903,10 +904,11 @@ async fn issue_reactions_list(
             )
         ) ORDER BY r.created_at DESC), '[]'::jsonb)
         FROM issue_reactions r
+        JOIN issues i ON i.id = r.issue_id AND i.project_id = r.project_id AND i.workspace_id = r.workspace_id
         JOIN users u ON u.id = r.actor_id
         WHERE r.issue_id = $1 AND r.project_id = $2 AND r.workspace_id = $3
-          AND r.deleted_at IS NULL",
-    )
+          AND r.deleted_at IS NULL AND {ACTIVE}",
+    ))
     .bind(issue_id)
     .bind(b.project_id)
     .bind(b.workspace_id)
@@ -1048,7 +1050,7 @@ async fn comment_reactions_list(
         return Ok(Json(json!([])));
     }
 
-    let rows: Value = sqlx::query_scalar(
+    let rows: Value = sqlx::query_scalar(&format!(
         "SELECT COALESCE(jsonb_agg(jsonb_build_object(
             'id', cr.id,
             'actor', cr.actor_id,
@@ -1063,9 +1065,10 @@ async fn comment_reactions_list(
         FROM comment_reactions cr
         JOIN users u ON u.id = cr.actor_id
         JOIN issue_comments c ON c.id = cr.comment_id
+        JOIN issues i ON i.id = c.issue_id AND i.project_id = c.project_id AND i.workspace_id = c.workspace_id
         WHERE cr.comment_id = $1 AND cr.project_id = $2 AND cr.workspace_id = $3
-          AND c.access = 'EXTERNAL' AND cr.deleted_at IS NULL",
-    )
+          AND c.access = 'EXTERNAL' AND c.deleted_at IS NULL AND cr.deleted_at IS NULL AND {ACTIVE}",
+    ))
     .bind(comment_id)
     .bind(b.project_id)
     .bind(b.workspace_id)
@@ -1087,14 +1090,15 @@ async fn comment_reaction_create(
         return Err(ApiError::bad("Reactions are not enabled for this board"));
     }
 
-    // Verify comment is external and bound to board project
-    let comment_ok: (bool,) = sqlx::query_as(
+    // Verify comment is external and belongs to a board-visible work item
+    let comment_ok: (bool,) = sqlx::query_as(&format!(
         "SELECT EXISTS (
-            SELECT 1 FROM issue_comments
-            WHERE id = $1 AND project_id = $2 AND workspace_id = $3
-              AND access = 'EXTERNAL' AND deleted_at IS NULL
+            SELECT 1 FROM issue_comments c
+            JOIN issues i ON i.id = c.issue_id AND i.project_id = c.project_id AND i.workspace_id = c.workspace_id
+            WHERE c.id = $1 AND c.project_id = $2 AND c.workspace_id = $3
+              AND c.access = 'EXTERNAL' AND c.deleted_at IS NULL AND {ACTIVE}
         )",
-    )
+    ))
     .bind(comment_id)
     .bind(b.project_id)
     .bind(b.workspace_id)
@@ -1170,14 +1174,15 @@ async fn comment_reaction_destroy(
     }
 
     let mut tx = st.db.begin().await?;
-    let row: Option<(Uuid, Uuid)> = sqlx::query_as(
+    let row: Option<(Uuid, Uuid)> = sqlx::query_as(&format!(
         "UPDATE comment_reactions cr
          SET deleted_at = now()
          FROM issue_comments c
+         JOIN issues i ON i.id = c.issue_id AND i.project_id = c.project_id AND i.workspace_id = c.workspace_id
          WHERE cr.comment_id = c.id AND cr.comment_id = $1 AND cr.reaction = $2 AND cr.actor_id = $3
            AND cr.project_id = $4 AND cr.workspace_id = $5 AND c.access = 'EXTERNAL'
-           AND c.project_id=$4 AND c.workspace_id=$5 AND c.deleted_at IS NULL AND cr.deleted_at IS NULL RETURNING cr.id,c.issue_id",
-    )
+           AND c.project_id=$4 AND c.workspace_id=$5 AND c.deleted_at IS NULL AND cr.deleted_at IS NULL AND {ACTIVE} RETURNING cr.id,c.issue_id",
+    ))
     .bind(comment_id)
     .bind(&reaction_code)
     .bind(user.id)
@@ -1387,12 +1392,18 @@ struct IntakeIssuePayload {
 /// GET /api/public/anchor/{anchor}/intakes/{intake_id}/intake-issues/
 async fn intake_issues_list(
     State(st): State<AppState>,
-    _user: MaybeUser,
+    user: CurrentUser,
     Path((anchor, intake_id)): Path<(String, Uuid)>,
 ) -> ApiResult {
     let b = require_anchor(&st.db, &anchor).await?;
-    if b.intake_id != Some(intake_id) {
+    if b.intake_id.is_none() {
         return Err(ApiError::bad("Intake is not enabled for this Project Board"));
+    }
+    if b.intake_id != Some(intake_id) {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            json!({"error": "Intake not found"}),
+        ));
     }
 
     let rows: Value = sqlx::query_scalar(
@@ -1419,11 +1430,12 @@ async fn intake_issues_list(
         FROM intake_issues ii
         JOIN issues i ON i.id = ii.issue_id
         WHERE ii.intake_id = $1 AND ii.project_id = $2 AND ii.workspace_id = $3
-          AND ii.deleted_at IS NULL AND i.deleted_at IS NULL",
+          AND ii.created_by_id = $4 AND ii.deleted_at IS NULL AND i.deleted_at IS NULL",
     )
     .bind(intake_id)
     .bind(b.project_id)
     .bind(b.workspace_id)
+    .bind(user.id)
     .fetch_one(&st.db)
     .await?;
 
@@ -1996,8 +2008,17 @@ async fn public_intake_issue_retrieve(
     user: CurrentUser,
     Path((anchor, intake_id, pk)): Path<(String, Uuid, Uuid)>,
 ) -> ApiResult {
-    let (_, ii) = check_intake_issue_pk(&st, &user, &anchor, intake_id, pk).await?;
-    let out: (Value,) = sqlx::query_as(
+    let b = require_anchor(&st.db, &anchor).await?;
+    if b.intake_id.is_none() {
+        return Err(ApiError::bad("Intake is not enabled for this Project Board"));
+    }
+    if b.intake_id != Some(intake_id) {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            json!({"error": "Intake issue not found"}),
+        ));
+    }
+    let out: Option<(Value,)> = sqlx::query_as(
         "SELECT jsonb_build_object(
             'id', i.id,
             'name', i.name,
@@ -2022,13 +2043,24 @@ async fn public_intake_issue_retrieve(
         )
         FROM intake_issues ii
         JOIN issues i ON i.id = ii.issue_id
-        WHERE ii.id = $1",
+        WHERE ii.id = $1 AND ii.intake_id = $2 AND ii.project_id = $3 AND ii.workspace_id = $4
+          AND ii.created_by_id = $5 AND ii.deleted_at IS NULL AND i.deleted_at IS NULL",
     )
-    .bind(ii.id)
-    .fetch_one(&st.db)
+    .bind(pk)
+    .bind(intake_id)
+    .bind(b.project_id)
+    .bind(b.workspace_id)
+    .bind(user.id)
+    .fetch_optional(&st.db)
     .await?;
 
-    Ok(Json(out.0))
+    let (val,) = out.ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            json!({"error": "Intake issue not found"}),
+        )
+    })?;
+    Ok(Json(val))
 }
 
 async fn public_intake_issue_patch(

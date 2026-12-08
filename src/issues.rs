@@ -859,15 +859,21 @@ async fn archive_detail(
     State(st): State<AppState>,
     user: CurrentUser,
     Path((slug, pid, iid)): Path<IssuePath>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
     let p = visible_issue(&st, &user, &slug, pid, iid).await?;
     p.require(&[ADMIN, MEMBER])?;
+    let rel_expand = workitems::relation_expand_sql(&q, "$4");
     let sql = format!(
-        "SELECT {} || jsonb_build_object('description_html',i.description_html) FROM issues i WHERE i.id=$1 AND i.project_id=$2 AND i.workspace_id=$3 AND i.deleted_at IS NULL AND i.archived_at IS NOT NULL",
-        workitems::ITEM_JSON
+        "SELECT ({item} || jsonb_build_object('description_html',i.description_html)){rel_expand} FROM issues i WHERE i.id=$1 AND i.project_id=$2 AND i.workspace_id=$3 AND $4::uuid IS NOT NULL AND i.deleted_at IS NULL AND i.archived_at IS NOT NULL",
+        item = workitems::ITEM_JSON
     );
     json_row(
-        sqlx::query_scalar(&sql).bind(iid).bind(pid).bind(p.workspace_id()),
+        sqlx::query_scalar(&sql)
+            .bind(iid)
+            .bind(pid)
+            .bind(p.workspace_id())
+            .bind(user.id),
         &st.db,
     )
     .await
@@ -1143,6 +1149,7 @@ async fn identifier_detail(
     .ok_or_else(ApiError::not_found)?;
     let p = require_project(&st.db, &user, &slug, pid).await?;
     let id:Uuid=sqlx::query_scalar("SELECT id FROM issues WHERE workspace_id=$1 AND project_id=$2 AND sequence_id=$3 AND deleted_at IS NULL AND (NOT $4 OR created_by_id=$5)").bind(ws.workspace_id).bind(pid).bind(seq).bind(p.restricted_guest()).bind(user.id).fetch_optional(&st.db).await?.ok_or_else(ApiError::not_found)?;
+    let rel_expand = workitems::relation_expand_sql(&query, "$4");
     let sql = format!(
         "SELECT ({} - 'state__group' - 'type_id') || jsonb_build_object('description_html',i.description_html,
          'is_subscribed', EXISTS(SELECT 1 FROM issue_subscribers s WHERE s.workspace_id=i.workspace_id AND s.project_id=i.project_id AND s.issue_id=i.id AND s.subscriber_id=$4 AND s.deleted_at IS NULL),
@@ -1150,7 +1157,7 @@ async fn identifier_detail(
          || CASE WHEN $5 THEN jsonb_build_object('parent', (SELECT jsonb_build_object('id',p.id,'sequence_id',p.sequence_id,'project_id',p.project_id) FROM issues p WHERE p.id=i.parent_id AND p.workspace_id=i.workspace_id AND p.project_id=i.project_id AND p.deleted_at IS NULL)) ELSE '{{}}'::jsonb END
          || CASE WHEN $6 THEN jsonb_build_object('issue_reactions', COALESCE((SELECT jsonb_agg(jsonb_build_object('id',r.id,'actor',r.actor_id,'issue',r.issue_id,'reaction',r.reaction,'display_name',u.display_name)) FROM issue_reactions r JOIN users u ON u.id=r.actor_id WHERE r.workspace_id=i.workspace_id AND r.project_id=i.project_id AND r.issue_id=i.id AND r.deleted_at IS NULL),'[]'::jsonb)) ELSE '{{}}'::jsonb END
          || CASE WHEN $7 THEN jsonb_build_object('issue_link', COALESCE((SELECT jsonb_agg(jsonb_build_object('id',l.id,'issue_id',l.issue_id,'title',l.title,'url',l.url,'metadata',l.metadata,'created_by_id',l.created_by_id,'created_at',l.created_at)) FROM issue_links l WHERE l.workspace_id=i.workspace_id AND l.project_id=i.project_id AND l.issue_id=i.id AND l.deleted_at IS NULL),'[]'::jsonb)) ELSE '{{}}'::jsonb END
-         || CASE WHEN $8 THEN jsonb_build_object('issue_attachments', COALESCE((SELECT jsonb_agg(jsonb_build_object('id',f.id,'asset',f.asset,'attributes',f.attributes,'created_by',f.created_by_id,'updated_at',f.updated_at,'updated_by',f.updated_by_id,'asset_url','/api/assets/v2/workspaces/' || $9 || '/projects/' || f.project_id || '/issues/' || f.issue_id || '/attachments/' || f.id || '/')) FROM file_assets f WHERE f.workspace_id=i.workspace_id AND f.project_id=i.project_id AND f.issue_id=i.id AND f.entity_type='ISSUE_ATTACHMENT' AND f.deleted_at IS NULL),'[]'::jsonb)) ELSE '{{}}'::jsonb END
+         || CASE WHEN $8 THEN jsonb_build_object('issue_attachments', COALESCE((SELECT jsonb_agg(jsonb_build_object('id',f.id,'asset',f.asset,'attributes',f.attributes,'created_by',f.created_by_id,'updated_at',f.updated_at,'updated_by',f.updated_by_id,'asset_url','/api/assets/v2/workspaces/' || $9 || '/projects/' || f.project_id || '/issues/' || f.issue_id || '/attachments/' || f.id || '/')) FROM file_assets f WHERE f.workspace_id=i.workspace_id AND f.project_id=i.project_id AND f.issue_id=i.id AND f.entity_type='ISSUE_ATTACHMENT' AND f.deleted_at IS NULL),'[]'::jsonb)) ELSE '{{}}'::jsonb END{rel_expand}
          FROM issues i WHERE i.workspace_id=$1 AND i.project_id=$2 AND i.id=$3 AND i.deleted_at IS NULL",
         workitems::ITEM_JSON
     );
@@ -1256,8 +1263,9 @@ async fn relations(
     Path((slug, pid, iid)): Path<IssuePath>,
 ) -> ApiResult {
     let p = visible_issue(&st, &user, &slug, pid, iid).await?;
+    let vis = workitems::visible_issue_sql("i", "$4");
     let sql = format!(
-        "SELECT jsonb_build_object('kind',CASE WHEN r.relation_type='blocked_by' AND r.related_issue_id=$1 THEN 'blocking' WHEN r.relation_type='start_before' AND r.related_issue_id=$1 THEN 'start_after' WHEN r.relation_type='finish_before' AND r.related_issue_id=$1 THEN 'finish_after' ELSE r.relation_type END,'item',{item}) FROM issue_relations r JOIN issues i ON i.id=CASE WHEN r.issue_id=$1 THEN r.related_issue_id ELSE r.issue_id END AND i.workspace_id=$3 WHERE r.workspace_id=$3 AND (r.issue_id=$1 OR r.related_issue_id=$1) AND r.deleted_at IS NULL AND i.deleted_at IS NULL AND i.archived_at IS NULL AND NOT i.is_draft AND EXISTS(SELECT 1 FROM project_members pm WHERE pm.project_id=i.project_id AND pm.workspace_id=$3 AND pm.member_id=$4 AND pm.is_active AND pm.deleted_at IS NULL) AND (NOT $5 OR i.created_by_id=$4)",
+        "SELECT jsonb_build_object('kind',CASE WHEN r.relation_type='blocked_by' AND r.related_issue_id=$1 THEN 'blocking' WHEN r.relation_type='start_before' AND r.related_issue_id=$1 THEN 'start_after' WHEN r.relation_type='finish_before' AND r.related_issue_id=$1 THEN 'finish_after' ELSE r.relation_type END,'item',{item}) FROM issue_relations r JOIN issues i ON i.id=CASE WHEN r.issue_id=$1 THEN r.related_issue_id ELSE r.issue_id END AND i.workspace_id=$3 WHERE r.workspace_id=$3 AND (r.issue_id=$1 OR r.related_issue_id=$1) AND r.deleted_at IS NULL AND {ACTIVE} AND {vis}",
         item = workitems::ITEM_JSON
     );
     let sql = sql.replace(
@@ -1269,7 +1277,6 @@ async fn relations(
         .bind(pid)
         .bind(p.workspace_id())
         .bind(user.id)
-        .bind(p.restricted_guest())
         .fetch_all(&st.db)
         .await?;
     let mut out = serde_json::Map::new();
@@ -1319,13 +1326,22 @@ async fn relation_create(
     let ids = uuid_list(&body, "issues")?;
     let mut tx = st.db.begin().await?;
     let mut rows = Vec::new();
+    let vis = workitems::visible_issue_sql("i", "$3");
+    let valid_sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM issues i WHERE i.id=$1 AND i.workspace_id=$2 AND {ACTIVE} AND {vis})"
+    );
     for id in ids {
         if id == iid {
             return Err(ApiError::bad("Cannot relate an issue to itself"));
         }
-        let valid:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM issues i JOIN project_members pm ON pm.project_id=i.project_id AND pm.workspace_id=i.workspace_id WHERE i.id=$1 AND i.workspace_id=$2 AND i.deleted_at IS NULL AND i.archived_at IS NULL AND NOT i.is_draft AND pm.member_id=$3 AND pm.is_active AND pm.deleted_at IS NULL AND (NOT $4 OR i.created_by_id=$3))").bind(id).bind(p.workspace_id()).bind(user.id).bind(p.restricted_guest()).fetch_one(&mut *tx).await?;
+        let valid: bool = sqlx::query_scalar(&valid_sql)
+            .bind(id)
+            .bind(p.workspace_id())
+            .bind(user.id)
+            .fetch_one(&mut *tx)
+            .await?;
         if !valid {
-            return Err(ApiError::bad("Invalid related issue"));
+            continue;
         }
         let (a, b) = if reverse { (id, iid) } else { (iid, id) };
         let row:Option<Value>=sqlx::query_scalar("INSERT INTO issue_relations (workspace_id,project_id,issue_id,related_issue_id,relation_type,created_by_id,updated_by_id) VALUES ($1,$2,$3,$4,$5,$6,$6) ON CONFLICT DO NOTHING RETURNING (to_jsonb(issue_relations)-'workspace_id'-'project_id'-'issue_id'-'related_issue_id'-'created_by_id'-'updated_by_id') || jsonb_build_object('workspace',workspace_id,'project',project_id,'issue',issue_id,'related_issue',related_issue_id,'created_by',created_by_id,'updated_by',updated_by_id)").bind(p.workspace_id()).bind(pid).bind(a).bind(b).bind(stored).bind(user.id).fetch_optional(&mut *tx).await?;
@@ -1347,6 +1363,21 @@ async fn relation_remove(
     p.require(&[ADMIN, MEMBER])?;
     let other = uuid_of(&body, "related_issue").ok_or_else(|| ApiError::bad("Invalid related issue"))?;
     let mut tx = st.db.begin().await?;
+    let vis = workitems::visible_issue_sql("i", "$3");
+    let visible: bool = sqlx::query_scalar(&format!(
+        "SELECT EXISTS(SELECT 1 FROM issues i WHERE i.id=$1 AND i.workspace_id=$2 AND i.deleted_at IS NULL AND {vis})"
+    ))
+    .bind(other)
+    .bind(p.workspace_id())
+    .bind(user.id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !visible {
+        return Err(ApiError(
+            axum::http::StatusCode::NOT_FOUND,
+            serde_json::json!({"error": "Issue relation not found"}),
+        ));
+    }
     let relation: Option<(String, Uuid)> = sqlx::query_as("UPDATE issue_relations SET deleted_at=now(),updated_at=now(),updated_by_id=$4 WHERE id=(SELECT id FROM issue_relations WHERE workspace_id=$1 AND ((issue_id=$2 AND related_issue_id=$3) OR (issue_id=$3 AND related_issue_id=$2)) AND deleted_at IS NULL LIMIT 1) RETURNING relation_type,issue_id").bind(p.workspace_id()).bind(iid).bind(other).bind(user.id).fetch_optional(&mut *tx).await?;
     let (stored, source) = relation.ok_or_else(ApiError::not_found)?;
     let kind = s(&body, "relation_type").unwrap_or(if source == iid {
@@ -2337,7 +2368,7 @@ pub(crate) async fn update(
         user.id,
         crate::webhook_out::changes(&webhook_before, &webhook_body),
     );
-    detail(State(st), user, Path((slug, project_id, issue_id))).await
+    detail(State(st), user, Path((slug, project_id, issue_id)), Query(HashMap::new())).await
 }
 
 async fn destroy(
@@ -2651,6 +2682,7 @@ async fn detail(
     State(st): State<AppState>,
     user: CurrentUser,
     Path((slug, project_id, issue_id)): Path<(String, Uuid, Uuid)>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
     let p = require_project(&st.db, &user, &slug, project_id).await?;
     p.require(&[ADMIN, MEMBER, GUEST])?;
@@ -2664,16 +2696,17 @@ async fn detail(
             project_id: Some(project_id),
         },
     );
+    let rel_expand = workitems::relation_expand_sql(&q, "$4");
     let sql = format!(
-        "SELECT {} || jsonb_build_object('description_html', i.description_html,
+        "SELECT ({item} || jsonb_build_object('description_html', i.description_html,
           'is_subscribed', EXISTS (SELECT 1 FROM issue_subscribers sub WHERE sub.issue_id = i.id
           AND sub.workspace_id = i.workspace_id AND sub.project_id = i.project_id
           AND sub.subscriber_id = $4 AND sub.deleted_at IS NULL), 'is_intake',
           EXISTS (SELECT 1 FROM intake_issues ii WHERE ii.issue_id = i.id AND ii.project_id = i.project_id
-          AND ii.workspace_id = i.workspace_id AND ii.status IN (-2, 0) AND ii.deleted_at IS NULL))
+          AND ii.workspace_id = i.workspace_id AND ii.status IN (-2, 0) AND ii.deleted_at IS NULL))){rel_expand}
          FROM issues i WHERE i.project_id = $1 AND i.workspace_id = $2 AND i.id = $3
          AND {ACTIVE} AND (NOT $5 OR i.created_by_id = $4)",
-        workitems::ITEM_JSON
+        item = workitems::ITEM_JSON
     );
     json_row(
         sqlx::query_scalar(&sql)
@@ -2712,5 +2745,15 @@ async fn list(
             project_id: Some(project_id),
         },
     );
-    workitems::list(&st.db, base, &q, Scope::Project(project_id)).await
+    if q.get("expand")
+        .is_some_and(|e| e.split(',').any(|k| k == "issue_relation" || k == "issue_related"))
+    {
+        base.and("{}::uuid IS NOT NULL", Arg::Uuid(user.id));
+        let user_param = format!("${}", base.args.len());
+        let rel_expand = workitems::relation_expand_sql(&q, &user_param);
+        let item_sql = format!("({}{})", workitems::ITEM_JSON, rel_expand);
+        workitems::list_with(&st.db, base, &q, Scope::Project(project_id), &item_sql).await
+    } else {
+        workitems::list(&st.db, base, &q, Scope::Project(project_id)).await
+    }
 }
