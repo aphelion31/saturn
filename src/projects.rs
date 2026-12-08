@@ -1263,12 +1263,23 @@ pub async fn create_project(
     if let Some(lead) = uuid_of(extra, "project_lead")
         && lead != user_id
     {
+        // A workspace guest named project_lead stays at the guest role, matching member add.
+        let is_guest: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM workspace_members WHERE workspace_id=$1 AND member_id=$2 AND role=$3 AND is_active AND deleted_at IS NULL)",
+        )
+        .bind(workspace_id)
+        .bind(lead)
+        .bind(GUEST)
+        .fetch_one(&mut *tx)
+        .await?;
+        let lead_role = if is_guest { GUEST } else { ADMIN };
         sqlx::query(
-            "INSERT INTO project_members (workspace_id, project_id, member_id, role, created_by_id) VALUES ($1, $2, $3, 20, $4)",
+            "INSERT INTO project_members (workspace_id, project_id, member_id, role, created_by_id) VALUES ($1, $2, $3, $4, $5)",
         )
         .bind(workspace_id)
         .bind(id)
         .bind(lead)
+        .bind(lead_role)
         .bind(user_id)
         .execute(&mut *tx)
         .await?;

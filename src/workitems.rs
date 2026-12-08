@@ -45,6 +45,63 @@ pub const ACTIVE: &str = "i.deleted_at IS NULL AND i.archived_at IS NULL AND NOT
     AND NOT EXISTS (SELECT 1 FROM states ts WHERE ts.id = i.state_id AND ts.group = 'triage')
     AND EXISTS (SELECT 1 FROM projects pp WHERE pp.id = i.project_id AND pp.archived_at IS NULL AND pp.deleted_at IS NULL)";
 
+/// SQL predicate matching Plane's `visible_issue_q(user)` for work item alias `issue_alias`:
+/// active project member with role > GUEST, or GUEST with `guest_view_all_features`, or creator.
+pub fn visible_issue_sql(issue_alias: &str, user_param: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM project_members vpm
+         JOIN projects vp ON vp.id = vpm.project_id AND vp.workspace_id = vpm.workspace_id AND vp.deleted_at IS NULL
+         WHERE vpm.project_id = {issue_alias}.project_id AND vpm.workspace_id = {issue_alias}.workspace_id
+           AND vpm.member_id = {user_param} AND vpm.is_active AND vpm.deleted_at IS NULL
+           AND (vpm.role > 5 OR COALESCE(vp.guest_view_all_features, false) OR {issue_alias}.created_by_id = {user_param}))"
+    )
+}
+
+/// Optional JSONB concatenation for `?expand=issue_relation,issue_related`, keeping only visible related work items.
+pub fn relation_expand_sql(q: &HashMap<String, String>, user_param: &str) -> String {
+    let expand = q.get("expand").map(String::as_str).unwrap_or("");
+    let has_rel = expand.split(',').any(|p| p == "issue_relation");
+    let has_rev = expand.split(',').any(|p| p == "issue_related");
+    if !has_rel && !has_rev {
+        return String::new();
+    }
+    let vis = visible_issue_sql("ri", user_param);
+    let mut out = String::new();
+    if has_rel {
+        out.push_str(&format!(
+            " || jsonb_build_object('issue_relation', COALESCE((
+                SELECT jsonb_agg(jsonb_build_object(
+                    'id', ri.id, 'project_id', ri.project_id, 'sequence_id', ri.sequence_id, 'name', ri.name,
+                    'relation_type', rel.relation_type, 'state_id', ri.state_id, 'priority', ri.priority,
+                    'created_by', ri.created_by_id, 'created_at', ri.created_at, 'updated_at', ri.updated_at,
+                    'updated_by', ri.updated_by_id
+                ))
+                FROM issue_relations rel
+                JOIN issues ri ON ri.id = rel.related_issue_id AND ri.workspace_id = rel.workspace_id AND ri.deleted_at IS NULL
+                WHERE rel.issue_id = i.id AND rel.workspace_id = i.workspace_id AND rel.deleted_at IS NULL
+                  AND {vis}
+            ), '[]'::jsonb))"
+        ));
+    }
+    if has_rev {
+        out.push_str(&format!(
+            " || jsonb_build_object('issue_related', COALESCE((
+                SELECT jsonb_agg(jsonb_build_object(
+                    'id', ri.id, 'project_id', ri.project_id, 'sequence_id', ri.sequence_id, 'name', ri.name,
+                    'relation_type', rel.relation_type, 'state_id', ri.state_id, 'priority', ri.priority,
+                    'created_by', ri.created_by_id, 'created_at', ri.created_at, 'updated_at', ri.updated_at,
+                    'updated_by', ri.updated_by_id
+                ))
+                FROM issue_relations rel
+                JOIN issues ri ON ri.id = rel.issue_id AND ri.workspace_id = rel.workspace_id AND ri.deleted_at IS NULL
+                WHERE rel.related_issue_id = i.id AND rel.workspace_id = i.workspace_id AND rel.deleted_at IS NULL
+                  AND {vis}
+            ), '[]'::jsonb))"
+        ));
+    }
+    out
+}
+
 /// Bound parameter value.
 #[derive(Clone, Debug)]
 pub enum Arg {
@@ -516,5 +573,24 @@ mod tests {
         assert_eq!(parse_cursor(Some("junk")), (0, false));
         assert_eq!(order_sql("-created_at"), "i.created_at DESC");
         assert!(order_sql("; drop table x").starts_with("i.created_at"));
+    }
+
+    #[test]
+    fn visible_and_relation_expand_sql_shapes() {
+        let empty = HashMap::new();
+        assert_eq!(relation_expand_sql(&empty, "$4"), "");
+
+        let mut other = HashMap::new();
+        other.insert("expand".into(), "parent,issue_link".into());
+        assert_eq!(relation_expand_sql(&other, "$4"), "");
+
+        let mut both = HashMap::new();
+        both.insert("expand".into(), "issue_relation,issue_related".into());
+        let sql = relation_expand_sql(&both, "$9");
+        assert!(sql.contains("'issue_relation'"), "{sql}");
+        assert!(sql.contains("'issue_related'"), "{sql}");
+        assert!(sql.contains("vpm.role > 5"), "{sql}");
+        assert!(sql.contains("$9"), "{sql}");
+        assert!(visible_issue_sql("ri", "$3").contains("ri.created_by_id = $3"));
     }
 }

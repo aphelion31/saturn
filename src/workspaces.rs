@@ -40,7 +40,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/workspaces/{slug}/invitations/{pk}/",
-            get(invite_public).patch(invite_update).delete(invite_delete),
+            get(invite_retrieve).patch(invite_update).delete(invite_delete),
         )
         .route(
             "/api/workspaces/{slug}/invitations/{pk}/join/",
@@ -692,14 +692,47 @@ const INVITE_JSON: &str = "jsonb_build_object('id', i.id, 'email', i.email, 'rol
     'workspace', jsonb_build_object('id', w.id, 'name', w.name, 'slug', w.slug, 'logo', w.logo,
         'owner', w.owner_id, 'logo_url', NULLIF(w.logo, '')))";
 
+const INVITE_ADMIN_JSON: &str = "jsonb_build_object('id', i.id, 'email', i.email, 'role', i.role, 'accepted', i.accepted,
+    'responded_at', i.responded_at, 'message', i.message, 'created_at', i.created_at, 'updated_at', i.updated_at,
+    'created_by', i.created_by_id, 'updated_by', i.updated_by_id, 'deleted_at', i.deleted_at,
+    'token', i.token,
+    'invite_link', '/workspace-invitations/?invitation_id=' || i.id::text || '&slug=' || w.slug || '&token=' || i.token,
+    'workspace', jsonb_build_object('id', w.id, 'name', w.name, 'slug', w.slug, 'logo', w.logo,
+        'owner', w.owner_id, 'logo_url', NULLIF(w.logo, '')))";
+
+fn invite_projection(is_admin: bool) -> &'static str {
+    if is_admin { INVITE_ADMIN_JSON } else { INVITE_JSON }
+}
+
 async fn invites_list(State(st): State<AppState>, user: CurrentUser, Path(slug): Path<String>) -> ApiResult {
     let ws = require_workspace(&st.db, &user, &slug).await?;
-    ws.require(&[ADMIN])?;
+    ws.require(&[ADMIN, MEMBER])?;
+    let proj = invite_projection(ws.is_admin());
     json_rows(
         sqlx::query_scalar(&format!(
-            "SELECT {INVITE_JSON} FROM workspace_member_invites i JOIN workspaces w ON w.id = i.workspace_id
+            "SELECT {proj} FROM workspace_member_invites i JOIN workspaces w ON w.id = i.workspace_id
              WHERE i.workspace_id = $1 AND i.deleted_at IS NULL ORDER BY i.created_at"
         ))
+        .bind(ws.workspace_id),
+        &st.db,
+    )
+    .await
+}
+
+async fn invite_retrieve(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    Path((slug, pk)): Path<(String, Uuid)>,
+) -> ApiResult {
+    let ws = require_workspace(&st.db, &user, &slug).await?;
+    ws.require(&[ADMIN, MEMBER])?;
+    let proj = invite_projection(ws.is_admin());
+    json_row(
+        sqlx::query_scalar(&format!(
+            "SELECT {proj} FROM workspace_member_invites i JOIN workspaces w ON w.id = i.workspace_id
+             WHERE i.id = $1 AND i.workspace_id = $2 AND i.deleted_at IS NULL"
+        ))
+        .bind(pk)
         .bind(ws.workspace_id),
         &st.db,
     )
@@ -735,7 +768,7 @@ fn parse_invite_emails(b: &Value) -> Result<Vec<(String, u64)>, ApiError> {
     Ok(parsed)
 }
 
-/// Plane: create invites (admin). Invited role is capped at the caller's role.
+/// Plane: create invites (admin/member). Invited role is capped at the caller's role.
 async fn invites_create(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -743,7 +776,7 @@ async fn invites_create(
     Json(b): Json<Value>,
 ) -> ApiResult {
     let ws = require_workspace(&st.db, &user, &slug).await?;
-    ws.require(&[ADMIN])?;
+    ws.require(&[ADMIN, MEMBER])?;
     let parsed = parse_invite_emails(&b)?;
     let mut rows: Vec<(String, i16)> = Vec::with_capacity(parsed.len());
     for (addr, role) in parsed {
@@ -855,7 +888,7 @@ async fn invite_public(State(st): State<AppState>, Path((slug, pk)): Path<(Strin
     .await
 }
 
-/// Plane: change the role on a pending invite, capped at the caller's role.
+/// Plane: change the role on a pending invite, capped at the caller's role for both current and target roles.
 async fn invite_update(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -863,18 +896,33 @@ async fn invite_update(
     Json(b): Json<Value>,
 ) -> ApiResult {
     let ws = require_workspace(&st.db, &user, &slug).await?;
-    ws.require(&[ADMIN])?;
+    ws.require(&[ADMIN, MEMBER])?;
     let Some(obj) = b.as_object().filter(|o| o.len() == 1 && o.contains_key("role")) else {
         return Err(ApiError::bad("Only the role of an invitation can be updated"));
     };
-    let Some(role) = obj["role"].as_i64().filter(|r| (0..=i64::from(ws.role)).contains(r)) else {
+    let Some(role) = obj["role"]
+        .as_i64()
+        .filter(|r| matches!(*r, 5 | 15 | 20))
+    else {
         return Err(ApiError::bad("You cannot invite a user with higher role"));
     };
+    let current_role: i16 = sqlx::query_scalar(
+        "SELECT role FROM workspace_member_invites WHERE id = $1 AND workspace_id = $2 AND deleted_at IS NULL",
+    )
+    .bind(pk)
+    .bind(ws.workspace_id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    if role.max(i64::from(current_role)) > i64::from(ws.role) {
+        return Err(ApiError::bad("You cannot invite a user with higher role"));
+    }
+    let proj = invite_projection(ws.is_admin());
     json_row(
         sqlx::query_scalar(&format!(
             "WITH i AS (UPDATE workspace_member_invites SET role = $3, updated_at = now(), updated_by_id = $4
                         WHERE id = $1 AND workspace_id = $2 AND deleted_at IS NULL RETURNING *)
-             SELECT {INVITE_JSON} FROM i JOIN workspaces w ON w.id = i.workspace_id"
+             SELECT {proj} FROM i JOIN workspaces w ON w.id = i.workspace_id"
         ))
         .bind(pk)
         .bind(ws.workspace_id)
@@ -885,14 +933,27 @@ async fn invite_update(
     .await
 }
 
-/// Plane: delete a pending invite.
+/// Plane: delete a pending invite whose role does not exceed the caller's role.
 async fn invite_delete(
     State(st): State<AppState>,
     user: CurrentUser,
     Path((slug, pk)): Path<(String, Uuid)>,
 ) -> ApiResult<StatusCode> {
     let ws = require_workspace(&st.db, &user, &slug).await?;
-    ws.require(&[ADMIN])?;
+    ws.require(&[ADMIN, MEMBER])?;
+    let current_role: i16 = sqlx::query_scalar(
+        "SELECT role FROM workspace_member_invites WHERE id = $1 AND workspace_id = $2 AND deleted_at IS NULL",
+    )
+    .bind(pk)
+    .bind(ws.workspace_id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(ApiError::not_found)?;
+    if current_role > ws.role {
+        return Err(ApiError::bad(
+            "You cannot remove an invitation with a role higher than yours",
+        ));
+    }
     let r = sqlx::query("DELETE FROM workspace_member_invites WHERE id = $1 AND workspace_id = $2")
         .bind(pk)
         .bind(ws.workspace_id)
