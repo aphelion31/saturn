@@ -55,11 +55,41 @@ call POST "/api/workspaces/$SLUG/projects/$SMOKE_PROJECT/members/" '{"members":[
 MEMBERSHIP=$(field "[.[] | select(.member.id==\"$SMOKE_USER\")][0].id")
 call POST "/api/workspaces/$SLUG/projects/$SMOKE_PROJECT/issues/" '{"name":"Visible relation source"}'
 REL_SOURCE=$(field '.id')
+REL_SOURCE_SEQ=$(field '.sequence_id')
+REL_SOURCE_IDENT=$(psql "${DATABASE_URL:-postgres://localhost/saturn}" -Atc "SELECT identifier FROM projects WHERE id = '$SMOKE_PROJECT'")
 call POST "/api/workspaces/$SLUG/projects/$PROJECT/issues/" '{"name":"Hidden related issue"}'
 REL_HIDDEN=$(field '.id')
 call POST "/api/workspaces/$SLUG/projects/$SMOKE_PROJECT/issues/$REL_SOURCE/issue-relation/" '{"relation_type":"relates_to","issues":["'"$REL_HIDDEN"'"]}'
+# Plane #10507: relation list/remove/expand hide cross-project items the caller cannot view, and create drops hidden targets
+call POST "/api/workspaces/$SLUG/projects/$SMOKE_PROJECT/issues/" '{"name":"Visible peer issue"}'
+REL_VISIBLE=$(field '.id')
+rel_m_create=$(curl -s -b "$MEMBER_JAR" -w '\n%{http_code}' -X POST -H 'content-type: application/json' \
+  -d '{"relation_type":"relates_to","issues":["'"$REL_HIDDEN"'","'"$REL_VISIBLE"'"]}' \
+  "$BASE/api/workspaces/$SLUG/projects/$SMOKE_PROJECT/issues/$REL_SOURCE/issue-relation/")
+[[ "${rel_m_create##*$'\n'}" == 201 ]] || { echo "✖ Plane #10507: create w/ hidden target -> ${rel_m_create##*$'\n'}" >&2; exit 1; }
+jq -e --arg vis "$REL_VISIBLE" --arg hid "$REL_HIDDEN" 'length == 1 and any(.[]; .related_issue == $vis) and all(.[]; .related_issue != $hid)' <<<"${rel_m_create%$'\n'*}" >/dev/null \
+  || { echo "✖ Plane #10507: create did not filter hidden target: $rel_m_create" >&2; exit 1; }
 rel_body=$(curl -fsS -b "$MEMBER_JAR" "$BASE/api/workspaces/$SLUG/projects/$SMOKE_PROJECT/issues/$REL_SOURCE/issue-relation/")
-jq -e --arg id "$REL_HIDDEN" 'all(.relates_to[]; .id != $id)' <<<"$rel_body" >/dev/null
+jq -e --arg hid "$REL_HIDDEN" --arg vis "$REL_VISIBLE" 'all(.relates_to[]; .id != $hid) and any(.relates_to[]; .id == $vis)' <<<"$rel_body" >/dev/null \
+  || { echo "✖ Plane #10507: relation list leaked hidden target" >&2; exit 1; }
+rel_m_rm=$(curl -s -b "$MEMBER_JAR" -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' \
+  -d '{"related_issue":"'"$REL_HIDDEN"'"}' \
+  "$BASE/api/workspaces/$SLUG/projects/$SMOKE_PROJECT/issues/$REL_SOURCE/remove-relation/")
+[[ "$rel_m_rm" == 404 ]] || { echo "✖ Plane #10507: remove hidden relation -> $rel_m_rm (expected 404)" >&2; exit 1; }
+for ep in \
+  "/api/workspaces/$SLUG/projects/$SMOKE_PROJECT/issues/$REL_SOURCE/?expand=issue_relation,issue_related" \
+  "/api/workspaces/$SLUG/work-items/$REL_SOURCE_IDENT-$REL_SOURCE_SEQ/?expand=issue_relation,issue_related" \
+  "/api/workspaces/$SLUG/projects/$SMOKE_PROJECT/issues-detail/?expand=issue_relation,issue_related"; do
+  exp_body=$(curl -fsS -b "$MEMBER_JAR" "$BASE$ep")
+  if [[ "$ep" == *issues-detail* ]]; then
+    jq -e --arg src "$REL_SOURCE" --arg vis "$REL_VISIBLE" --arg hid "$REL_HIDDEN" '[.results[] | select(.id == $src)][0] | any(.issue_relation[]; .id == $vis) and all(.issue_relation[]; .id != $hid)' <<<"$exp_body" >/dev/null \
+      || { echo "✖ Plane #10507: $ep leaked hidden relation" >&2; exit 1; }
+  else
+    jq -e --arg vis "$REL_VISIBLE" --arg hid "$REL_HIDDEN" 'any(.issue_relation[]; .id == $vis) and all(.issue_relation[]; .id != $hid)' <<<"$exp_body" >/dev/null \
+      || { echo "✖ Plane #10507: $ep leaked hidden relation" >&2; exit 1; }
+  fi
+done
+echo "✔ Plane #10507: cross-project relation create/list/remove/expand honor visibility"
 COMPLETE_STATE=$(psql "${DATABASE_URL:-postgres://localhost/saturn}" -X -q -v ON_ERROR_STOP=1 -At -v project="$SMOKE_PROJECT" <<< "SELECT id FROM states WHERE project_id=:'project'::uuid AND \"group\"='completed' AND deleted_at IS NULL LIMIT 1")
 call PATCH "/api/workspaces/$SLUG/projects/$SMOKE_PROJECT/issues/$REL_SOURCE/" '{"state_id":"'"$COMPLETE_STATE"'"}'
 call POST "/api/workspaces/$SLUG/projects/$SMOKE_PROJECT/issues/" '{"name":"Child","parent_id":"'"$REL_SOURCE"'"}'
@@ -102,3 +132,29 @@ call PATCH "/api/workspaces/$SLUG/projects/$SMOKE_PROJECT/" '{"description":"Smo
 call POST "/api/workspaces/$SLUG/projects/$SMOKE_PROJECT/archive/"
 call DELETE "/api/workspaces/$SLUG/projects/$SMOKE_PROJECT/archive/"
 call DELETE "/api/workspaces/$SLUG/projects/$SMOKE_PROJECT/"
+
+# Plane #10508: workspace guest named project_lead stays role=5, deactivated workspace member rejected
+LEAD_GUEST_ID=$(psql "${DATABASE_URL:-postgres://localhost/saturn}" -At -v ON_ERROR_STOP=1 -v email="$EMAIL" -v slug="$SLUG" <<< "
+  WITH u AS (
+    INSERT INTO users (email, username, password, display_name, token, is_active, last_login_medium, token_updated_at)
+    SELECT 'lead-guest-' || gen_random_uuid()::text || '@example.com', gen_random_uuid()::text, password, 'LeadGuest', gen_random_uuid()::text, true, 'email', now()
+    FROM users WHERE email = :'email' RETURNING id
+  ),
+  wm AS (
+    INSERT INTO workspace_members (id, workspace_id, member_id, role, is_active, view_props, default_props, issue_props, explored_features, getting_started_checklist, tips)
+    SELECT gen_random_uuid(), w.id, u.id, 5, true, '{}', '{}', '{}', '{}', '{}', '{}'
+    FROM workspaces w, u WHERE w.slug = :'slug'
+  )
+  SELECT id FROM u
+" | head -1)
+call POST "/api/workspaces/$SLUG/projects/" '{"name":"GuestLeadProj '"$RANDOM"'","identifier":"GLP'"$RANDOM"'","project_lead":"'"$LEAD_GUEST_ID"'"}'
+GLP_ID=$(field '.id')
+GLP_ROLE=$(psql "${DATABASE_URL:-postgres://localhost/saturn}" -Atc "SELECT role FROM project_members WHERE project_id = '$GLP_ID' AND member_id = '$LEAD_GUEST_ID' AND deleted_at IS NULL")
+[[ "$GLP_ROLE" == "5" ]] || { echo "✖ Plane #10508: workspace guest project_lead got role $GLP_ROLE (expected 5)" >&2; exit 1; }
+call DELETE "/api/workspaces/$SLUG/projects/$GLP_ID/"
+psql "${DATABASE_URL:-postgres://localhost/saturn}" -X -q -c "UPDATE workspace_members SET is_active = false WHERE member_id = '$LEAD_GUEST_ID';"
+deact_out=$(curl -s -b "$jar" -w '\n%{http_code}' -X POST -H 'content-type: application/json' -d '{"name":"DeactLead '"$RANDOM"'","identifier":"DLP'"$RANDOM"'","project_lead":"'"$LEAD_GUEST_ID"'"}' "$BASE/api/workspaces/$SLUG/projects/")
+[[ "${deact_out##*$'\n'}" == 400 && "${deact_out%$'\n'*}" == *project_lead* ]] \
+  || { echo "✖ Plane #10508: deactivated project_lead -> $deact_out" >&2; exit 1; }
+psql "${DATABASE_URL:-postgres://localhost/saturn}" -X -q -c "UPDATE projects SET project_lead_id = NULL WHERE project_lead_id = '$LEAD_GUEST_ID'; DELETE FROM project_members WHERE member_id = '$LEAD_GUEST_ID'; DELETE FROM project_user_properties WHERE user_id = '$LEAD_GUEST_ID'; DELETE FROM workspace_members WHERE member_id = '$LEAD_GUEST_ID'; DELETE FROM profiles WHERE user_id = '$LEAD_GUEST_ID'; DELETE FROM user_notification_preferences WHERE user_id = '$LEAD_GUEST_ID'; DELETE FROM users WHERE id = '$LEAD_GUEST_ID';"
+echo "✔ Plane #10508: guest project_lead stays role 5 and deactivated member rejected"

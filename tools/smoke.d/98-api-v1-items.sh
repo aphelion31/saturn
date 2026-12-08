@@ -88,3 +88,54 @@ v1 GET "$V1/$ITEM/attachments/"
 jq -e 'type == "array"' <<<"$body" >/dev/null
 v1 DELETE "$V1/$PEER/"
 v1 DELETE "$V1/$ITEM/"
+
+# Plane #10507 & #10508 (v1): cross-project relation visibility + workspace guest project_lead role
+V1_IDS=$(psql "${DATABASE_URL:-postgres://localhost/saturn}" -At -v ON_ERROR_STOP=1 -v email="$EMAIL" -v slug="$SLUG" -v pid="$PROJECT" <<< "
+  WITH u AS (
+    INSERT INTO users (email, username, password, display_name, token, is_active, last_login_medium, token_updated_at)
+    SELECT 'v1-rel-' || gen_random_uuid()::text || '@example.com', gen_random_uuid()::text, password, 'V1Rel', gen_random_uuid()::text, true, 'email', now()
+    FROM users WHERE email = :'email' RETURNING id
+  ),
+  ws AS (SELECT id FROM workspaces WHERE slug = :'slug'),
+  wm AS (INSERT INTO workspace_members (id, workspace_id, member_id, role, is_active, view_props, default_props, issue_props, explored_features, getting_started_checklist, tips) SELECT gen_random_uuid(), ws.id, u.id, 15, true, '{}', '{}', '{}', '{}', '{}', '{}' FROM ws, u),
+  pm AS (INSERT INTO project_members (id, workspace_id, project_id, member_id, role, is_active, sort_order, created_at, updated_at) SELECT gen_random_uuid(), ws.id, :'pid'::uuid, u.id, 15, true, 65535, now(), now() FROM ws, u),
+  tok AS (INSERT INTO api_tokens (id, token, label, user_type, user_id, workspace_id, is_active, created_at, updated_at) SELECT gen_random_uuid(), 'v1_rel_tok_' || gen_random_uuid()::text, 'v1-rel', 0, u.id, ws.id, true, now(), now() FROM ws, u RETURNING token),
+  gst AS (
+    INSERT INTO users (email, username, password, display_name, token, is_active, last_login_medium, token_updated_at)
+    SELECT 'v1-gst-' || gen_random_uuid()::text || '@example.com', gen_random_uuid()::text, password, 'V1Guest', gen_random_uuid()::text, true, 'email', now()
+    FROM users WHERE email = :'email' RETURNING id
+  ),
+  gwm AS (INSERT INTO workspace_members (id, workspace_id, member_id, role, is_active, view_props, default_props, issue_props, explored_features, getting_started_checklist, tips) SELECT gen_random_uuid(), ws.id, gst.id, 5, true, '{}', '{}', '{}', '{}', '{}', '{}' FROM ws, gst)
+  SELECT u.id || ':' || tok.token || ':' || gst.id FROM u, tok, gst
+" | head -1)
+IFS=':' read -r V1_MEM_UID V1_MEM_TOK V1_GST_UID <<<"$V1_IDS"
+v1 POST "/api/v1/workspaces/$SLUG/projects/" '{"name":"V1 Sec '"$RANDOM"'","identifier":"V1S'"$RANDOM"'","network":0}'
+V1_SEC_PID=$(field '.id')
+v1 POST "$V1/" '{"name":"V1 home for rel"}'
+V1_HOME=$(field '.id')
+v1 POST "$V1/" '{"name":"V1 visible rel target"}'
+V1_VIS=$(field '.id')
+v1 POST "/api/v1/workspaces/$SLUG/projects/$V1_SEC_PID/work-items/" '{"name":"V1 secret rel target"}'
+V1_SEC=$(field '.id')
+c_v1_create=$(curl -s -H "X-Api-Key: $V1_MEM_TOK" -H 'content-type: application/json' -w '\n%{http_code}' \
+  -d '{"relation_type":"relates_to","issues":["'"$V1_SEC"'","'"$V1_VIS"'"]}' "$BASE$V1/$V1_HOME/relations/")
+[[ "${c_v1_create##*$'\n'}" == 201 ]] || { echo "✖ v1 relation create -> ${c_v1_create##*$'\n'}" >&2; exit 1; }
+jq -e --arg v "$V1_VIS" --arg s "$V1_SEC" 'length == 1 and any(.[]; .related_issue_id == $v) and all(.[]; .related_issue_id != $s)' <<<"${c_v1_create%$'\n'*}" >/dev/null \
+  || { echo "✖ Plane #10507 v1 create leaked/failed: $c_v1_create" >&2; exit 1; }
+v1 POST "$V1/$V1_HOME/relations/" '{"relation_type":"relates_to","issues":["'"$V1_SEC"'"]}'
+v1_list_mem=$(curl -fsS -H "X-Api-Key: $V1_MEM_TOK" "$BASE$V1/$V1_HOME/relations/")
+jq -e --arg v "$V1_VIS" --arg s "$V1_SEC" 'any(.relates_to[]; .issue_id == $v) and all(.relates_to[]; .issue_id != $s)' <<<"$v1_list_mem" >/dev/null \
+  || { echo "✖ Plane #10507 v1 list leaked hidden issue" >&2; exit 1; }
+c_v1_rm=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "X-Api-Key: $V1_MEM_TOK" -H 'content-type: application/json' -d '{"related_issue":"'"$V1_SEC"'"}' "$BASE$V1/$V1_HOME/relations/remove/")
+[[ "$c_v1_rm" == 404 ]] || { echo "✖ Plane #10507 v1 remove hidden -> $c_v1_rm (expected 404)" >&2; exit 1; }
+
+v1 POST "/api/v1/workspaces/$SLUG/projects/" '{"name":"V1 GuestLead '"$RANDOM"'","identifier":"VGL'"$RANDOM"'","project_lead":"'"$V1_GST_UID"'"}'
+V1_GLP=$(field '.id')
+[[ $(psql "${DATABASE_URL:-postgres://localhost/saturn}" -Atc "SELECT role FROM project_members WHERE project_id='$V1_GLP' AND member_id='$V1_GST_UID' AND deleted_at IS NULL") == 5 ]] \
+  || { echo "✖ Plane #10508 v1 workspace guest project_lead not role 5" >&2; exit 1; }
+v1 DELETE "/api/v1/workspaces/$SLUG/projects/$V1_GLP/"
+v1 DELETE "/api/v1/workspaces/$SLUG/projects/$V1_SEC_PID/"
+v1 DELETE "$V1/$V1_HOME/"
+v1 DELETE "$V1/$V1_VIS/"
+psql "${DATABASE_URL:-postgres://localhost/saturn}" -X -q -c "DELETE FROM api_tokens WHERE user_id='$V1_MEM_UID'; DELETE FROM project_members WHERE member_id IN ('$V1_MEM_UID','$V1_GST_UID'); DELETE FROM workspace_members WHERE member_id IN ('$V1_MEM_UID','$V1_GST_UID');"
+echo "✔ Plane #10507/#10508 v1 relations visibility & guest project_lead verified"

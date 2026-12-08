@@ -245,10 +245,10 @@ async fn create_project(
             let id = v
                 .as_str()
                 .and_then(|v| Uuid::parse_str(v).ok())
-                .ok_or_else(|| ApiError::bad("Invalid workspace member"))?;
+                .ok_or_else(|| ApiError::bad_body(json!({field: ["Invalid workspace member."]})))?;
             let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM workspace_members WHERE workspace_id=$1 AND member_id=$2 AND is_active AND deleted_at IS NULL)").bind(ws.workspace_id).bind(id).fetch_one(&st.db).await?;
             if !exists {
-                return Err(ApiError::bad("Invalid workspace member"));
+                return Err(ApiError::bad_body(json!({field: ["Invalid workspace member."]})));
             }
         }
     }
@@ -277,7 +277,7 @@ async fn update_project(
             let mid = v
                 .as_str()
                 .and_then(|v| Uuid::parse_str(v).ok())
-                .ok_or_else(|| ApiError::bad("Invalid workspace member"))?;
+                .ok_or_else(|| ApiError::bad_body(json!({field: ["Invalid workspace member."]})))?;
             let exists: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM workspace_members WHERE workspace_id=$1 AND member_id=$2 AND is_active AND deleted_at IS NULL)",
             )
@@ -286,7 +286,7 @@ async fn update_project(
             .fetch_one(&st.db)
             .await?;
             if !exists {
-                return Err(ApiError::bad("Invalid workspace member"));
+                return Err(ApiError::bad_body(json!({field: ["Invalid workspace member."]})));
             }
         }
     }

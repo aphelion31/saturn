@@ -55,3 +55,53 @@ if [[ -n "$UID_SELF" ]]; then
   jq -e '(.state_distribution|type=="array") and (.priority_distribution|type=="array") and (.present_cycles|type=="array") and (.upcoming_cycles|type=="array")' <<<"$body" >/dev/null \
     || { echo "✖ user-stats is missing distribution or cycle arrays" >&2; exit 1; }
 fi
+
+# Plane #10497: non-admin workspace members omit invitation token/invite_link and cannot update/delete higher-role invites
+inv_member_email="inv-member-$RANDOM-$RANDOM@example.com"
+inv_member_uid=$(psql "${DATABASE_URL:-postgres://localhost/saturn}" -At -v ON_ERROR_STOP=1 -v email="$inv_member_email" -v admin="$EMAIL" -v slug="$SLUG" <<< "
+  WITH u AS (
+    INSERT INTO users (email, username, password, display_name, token, is_active, last_login_medium, token_updated_at)
+    SELECT :'email', gen_random_uuid()::text, password, 'InvMember', gen_random_uuid()::text, true, 'email', now()
+    FROM users WHERE email = :'admin' RETURNING id
+  ),
+  wm AS (
+    INSERT INTO workspace_members (id, workspace_id, member_id, role, is_active, view_props, default_props, issue_props, explored_features, getting_started_checklist, tips)
+    SELECT gen_random_uuid(), w.id, u.id, 15, true, '{}', '{}', '{}', '{}', '{}', '{}'
+    FROM workspaces w, u WHERE w.slug = :'slug'
+  )
+  SELECT id FROM u
+" | head -1)
+inv_admin_email="inv-adm-$RANDOM@example.com"
+inv_mem_target="inv-mem-$RANDOM@example.com"
+call POST "/api/workspaces/$SLUG/invitations/" '{"emails":[{"email":"'"$inv_admin_email"'","role":20},{"email":"'"$inv_mem_target"'","role":15}]}'
+inv_admin_id=$(psql "${DATABASE_URL:-postgres://localhost/saturn}" -Atc "SELECT id FROM workspace_member_invites WHERE email = '$inv_admin_email' AND deleted_at IS NULL LIMIT 1")
+inv_mem_id=$(psql "${DATABASE_URL:-postgres://localhost/saturn}" -Atc "SELECT id FROM workspace_member_invites WHERE email = '$inv_mem_target' AND deleted_at IS NULL LIMIT 1")
+call GET "/api/workspaces/$SLUG/invitations/$inv_admin_id/"
+jq -e '.token and .invite_link' <<<"$body" >/dev/null || { echo "✖ admin invite retrieve missing token/invite_link" >&2; exit 1; }
+call GET "/api/workspaces/$SLUG/invitations/"
+jq -e --arg id "$inv_admin_id" 'any(.[]; .id == $id and .token and .invite_link)' <<<"$body" >/dev/null || { echo "✖ admin invite list missing token/invite_link" >&2; exit 1; }
+
+inv_member_jar=$(mktemp)
+curl -s -o /dev/null -c "$inv_member_jar" -d "email=$inv_member_email&password=$PASSWORD" "$BASE/auth/sign-in/"
+m_list=$(curl -fsS -b "$inv_member_jar" "$BASE/api/workspaces/$SLUG/invitations/")
+jq -e 'length >= 2 and all(.[]; (has("token") | not) and (has("invite_link") | not))' <<<"$m_list" >/dev/null \
+  || { echo "✖ Plane #10497: member invite list leaked token/invite_link: $m_list" >&2; exit 1; }
+m_get=$(curl -fsS -b "$inv_member_jar" "$BASE/api/workspaces/$SLUG/invitations/$inv_admin_id/")
+jq -e '(has("token") | not) and (has("invite_link") | not) and .role == 20' <<<"$m_get" >/dev/null \
+  || { echo "✖ Plane #10497: member invite retrieve leaked token: $m_get" >&2; exit 1; }
+m_patch=$(curl -fsS -b "$inv_member_jar" -X PATCH -H 'content-type: application/json' -d '{"role":5}' "$BASE/api/workspaces/$SLUG/invitations/$inv_mem_id/")
+jq -e '(has("token") | not) and (has("invite_link") | not) and .role == 5' <<<"$m_patch" >/dev/null \
+  || { echo "✖ Plane #10497: member invite patch leaked token: $m_patch" >&2; exit 1; }
+code=$(curl -s -o /dev/null -w '%{http_code}' -b "$inv_member_jar" -X PATCH -H 'content-type: application/json' -d '{"role":15}' "$BASE/api/workspaces/$SLUG/invitations/$inv_admin_id/")
+[[ "$code" == 400 ]] || { echo "✖ member patched admin invite -> $code (expected 400)" >&2; exit 1; }
+code=$(curl -s -o /dev/null -w '%{http_code}' -b "$inv_member_jar" -X DELETE "$BASE/api/workspaces/$SLUG/invitations/$inv_admin_id/")
+[[ "$code" == 400 ]] || { echo "✖ member deleted admin invite -> $code (expected 400)" >&2; exit 1; }
+code=$(curl -s -o /dev/null -w '%{http_code}' -b "$inv_member_jar" -X DELETE "$BASE/api/workspaces/$SLUG/invitations/$inv_mem_id/")
+[[ "$code" == 204 ]] || { echo "✖ member deleted member invite -> $code (expected 204)" >&2; exit 1; }
+code=$(curl -s -o /dev/null -w '%{http_code}' -b "$inv_member_jar" -X POST -H 'content-type: application/json' -d '{"emails":[{"email":"inv-hi-'$RANDOM'@example.com","role":20}]}' "$BASE/api/workspaces/$SLUG/invitations/")
+[[ "$code" == 400 ]] || { echo "✖ member invited role 20 -> $code (expected 400)" >&2; exit 1; }
+code=$(curl -s -o /dev/null -w '%{http_code}' -b "$inv_member_jar" -X POST -H 'content-type: application/json' -d '{"emails":[{"email":"inv-ok-'$RANDOM'@example.com","role":15}]}' "$BASE/api/workspaces/$SLUG/invitations/")
+[[ "$code" == 200 ]] || { echo "✖ member invited role 15 -> $code (expected 200)" >&2; exit 1; }
+rm -f "$inv_member_jar"
+psql "${DATABASE_URL:-postgres://localhost/saturn}" -X -q -c "DELETE FROM workspace_member_invites WHERE email LIKE 'inv-%@example.com'; DELETE FROM workspace_members WHERE member_id = '$inv_member_uid'; DELETE FROM profiles WHERE user_id = '$inv_member_uid'; DELETE FROM user_notification_preferences WHERE user_id = '$inv_member_uid'; DELETE FROM users WHERE id = '$inv_member_uid';"
+echo "✔ Plane #10497: member invite tokens hidden and higher-role updates/deletes blocked"

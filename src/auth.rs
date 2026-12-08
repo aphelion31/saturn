@@ -1289,9 +1289,25 @@ pub async fn require_instance_admin(st: &AppState, user: &CurrentUser) -> Result
     }
 }
 
+/// Parse `APP_VERSION`: empty when unset/whitespace, stripping a leading `v` before an ASCII digit.
+pub(crate) fn parse_app_version(raw: Option<&str>) -> String {
+    let v = raw.unwrap_or("").trim();
+    if v.is_empty() {
+        return String::new();
+    }
+    match v.strip_prefix('v') {
+        Some(rest) if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) => rest.to_string(),
+        _ => v.to_string(),
+    }
+}
+
 /// Make sure the single `instances` row exists (Plane creates it with `register_instance`).
 pub async fn ensure_instance(db: &sqlx::PgPool) -> anyhow::Result<()> {
-    sqlx::query(
+    let version = parse_app_version(std::env::var("APP_VERSION").ok().as_deref());
+    if version.is_empty() {
+        tracing::info!("APP_VERSION is not set; the instance version will be empty");
+    }
+    let inserted = sqlx::query(
         "INSERT INTO instances (instance_name, instance_id, current_version, latest_version, last_checked_at, domain,
                                 is_setup_done, is_signup_screen_visited, is_verified, is_telemetry_enabled,
                                 is_support_required, edition, is_test, is_current_version_deprecated)
@@ -1299,9 +1315,18 @@ pub async fn ensure_instance(db: &sqlx::PgPool) -> anyhow::Result<()> {
          WHERE NOT EXISTS (SELECT 1 FROM instances)",
     )
     .bind(Uuid::new_v4().simple().to_string())
-    .bind(env!("CARGO_PKG_VERSION"))
+    .bind(&version)
     .execute(db)
     .await?;
+    if inserted.rows_affected() == 0 {
+        sqlx::query(
+            "UPDATE instances SET current_version = $1, latest_version = $1, last_checked_at = now()
+             WHERE id = (SELECT id FROM instances ORDER BY created_at LIMIT 1)",
+        )
+        .bind(&version)
+        .execute(db)
+        .await?;
+    }
     Ok(())
 }
 
@@ -1659,5 +1684,18 @@ mod tests {
             "198.51.100.1, 203.0.113.9, 10.0.0.5".parse().unwrap(),
         );
         assert_eq!(client_ip_with(&h3, true, 2), "203.0.113.9");
+    }
+
+    #[test]
+    fn app_version_parsing() {
+        assert_eq!(parse_app_version(None), "");
+        assert_eq!(parse_app_version(Some("")), "");
+        assert_eq!(parse_app_version(Some("   ")), "");
+        assert_eq!(parse_app_version(Some("v1.5.2")), "1.5.2");
+        assert_eq!(parse_app_version(Some("v1.5.2-rc1")), "1.5.2-rc1");
+        assert_eq!(parse_app_version(Some("  v1.5.2  ")), "1.5.2");
+        assert_eq!(parse_app_version(Some("1.5.2")), "1.5.2");
+        assert_eq!(parse_app_version(Some("vnext")), "vnext");
+        assert_eq!(parse_app_version(Some("V1.5.2")), "V1.5.2");
     }
 }
