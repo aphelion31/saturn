@@ -260,6 +260,22 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// Extract a non-empty `token` query parameter from `next_path` (e.g. `/workspace-invitations/?...&token=abc`).
+pub(crate) fn extract_invite_token(next_path: Option<&str>) -> Option<String> {
+    let raw = next_path?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let parsed = url::Url::parse(raw)
+        .or_else(|_| url::Url::parse(&format!("https://saturn.invalid/{}", raw.trim_start_matches('/'))))
+        .ok()?;
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k == "token")
+        .map(|(_, v)| v.into_owned())
+        .filter(|v| !v.is_empty())
+}
+
 /// Same rules as Plane's `validate_next_path`: relative path only, no `//`, no `..`, and safe after up to 3 percent-decode rounds.
 pub(crate) fn safe_next(p: Option<&str>) -> String {
     let Some(p) = p else { return String::new() };
@@ -446,17 +462,15 @@ pub(crate) async fn landing(st: &AppState, user_id: Uuid, email: &str) -> Result
     })
 }
 
-/// Mirrors Plane's `can_claim_invites_by_email`: user email is verified or instance has no SMTP host configured.
+/// Mirrors Plane's `can_claim_invites_by_email`: only a verified email can claim invites without a token.
+/// On an instance without SMTP, invitees join via the invite link (and token) shared by an admin.
 pub(crate) async fn can_claim_invites_by_email(st: &AppState, user_id: Uuid) -> Result<bool, ApiError> {
     let verified: bool = sqlx::query_scalar("SELECT is_email_verified FROM users WHERE id = $1")
         .bind(user_id)
         .fetch_optional(&st.db)
         .await?
         .unwrap_or(false);
-    if verified {
-        return Ok(true);
-    }
-    Ok(crate::outbound::config(st, "EMAIL_HOST", "").await.trim().is_empty())
+    Ok(verified)
 }
 
 /// Join workspaces and projects whose invites this email already accepted (`process_workspace_project_invitations`).
@@ -669,7 +683,15 @@ async fn magic_auth(
         return Ok(fail("USER_ACCOUNT_DEACTIVATED"));
     }
     if signup && config_value(&st, "ENABLE_SIGNUP", "0").await != "1" {
-        return Ok(fail("SIGNUP_DISABLED"));
+        let invited: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM workspace_member_invites WHERE lower(email) = $1 AND deleted_at IS NULL)",
+        )
+        .bind(&email)
+        .fetch_one(&st.db)
+        .await?;
+        if !invited {
+            return Ok(fail("SIGNUP_DISABLED"));
+        }
     }
     let key = format!("magic_{email}");
     let mut tx = st.db.begin().await?;
@@ -1193,12 +1215,19 @@ async fn sign_up(st: AppState, headers: HeaderMap, f: AuthForm, app: App) -> Res
         return Ok(err_redirect(&st, app, &next, "USER_ALREADY_EXIST", Some(&email)));
     }
     if config_value(&st, "ENABLE_SIGNUP", "1").await == "0" {
-        let invited: (i64,) =
-            sqlx::query_as("SELECT count(*) FROM workspace_member_invites WHERE email = $1 AND deleted_at IS NULL")
+        let proven = match extract_invite_token(f.next_path.as_deref()) {
+            Some(ref tok) => {
+                sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM workspace_member_invites WHERE lower(email) = $1 AND token = $2 AND deleted_at IS NULL)",
+                )
                 .bind(&email)
+                .bind(tok)
                 .fetch_one(&st.db)
-                .await?;
-        if invited.0 == 0 {
+                .await?
+            }
+            None => false,
+        };
+        if !proven {
             return Ok(err_redirect(&st, app, &next, "SIGNUP_DISABLED", Some(&email)));
         }
     }
@@ -1697,5 +1726,23 @@ mod tests {
         assert_eq!(parse_app_version(Some("1.5.2")), "1.5.2");
         assert_eq!(parse_app_version(Some("vnext")), "vnext");
         assert_eq!(parse_app_version(Some("V1.5.2")), "V1.5.2");
+    }
+
+    #[test]
+    fn invite_token_extraction() {
+        assert_eq!(
+            extract_invite_token(Some(
+                "/workspace-invitations/?invitation_id=1&slug=acme&token=invite-token"
+            )),
+            Some("invite-token".into())
+        );
+        assert_eq!(
+            extract_invite_token(Some("https://saturn.example/workspace-invitations/?token=a%2Bb#frag")),
+            Some("a+b".into())
+        );
+        assert_eq!(extract_invite_token(Some("/workspace-invitations/?token=")), None);
+        assert_eq!(extract_invite_token(Some("/workspace-invitations/?slug=acme")), None);
+        assert_eq!(extract_invite_token(Some("")), None);
+        assert_eq!(extract_invite_token(None), None);
     }
 }
