@@ -29,7 +29,7 @@ services:
     build:
       context: .
       dockerfile: docker/axum/Dockerfile
-    image: saturn-axum:${SATURN_VERSION:-1.6.0}
+    image: saturn-axum:${SATURN_VERSION:-1.7.0}
     pull_policy: build
     depends_on:
       postgres:
@@ -84,7 +84,7 @@ services:
     build:
       context: .
       dockerfile: docker/nginx/Dockerfile
-    image: saturn-nginx:${SATURN_VERSION:-1.6.0}
+    image: saturn-nginx:${SATURN_VERSION:-1.7.0}
     pull_policy: build
     depends_on:
       axum:
