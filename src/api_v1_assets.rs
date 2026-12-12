@@ -196,17 +196,28 @@ async fn lookup(
     slug: &str,
     id: Uuid,
 ) -> Result<(Value, bool, assets::PermAsset, i16), ApiError> {
-    type LookupAssetRow = (Value, bool, Option<Uuid>, Option<String>, Option<Uuid>);
+    type LookupAssetRow = (
+        Value,
+        bool,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<String>,
+        Option<Uuid>,
+    );
     let ws = require_workspace(&st.db, user, slug).await?;
     let row: Option<LookupAssetRow> = sqlx::query_as(
-        "SELECT attributes, is_uploaded, project_id, entity_type, created_by_id
+        "SELECT attributes, is_uploaded, project_id, issue_id, comment_id, page_id, draft_issue_id, entity_type, created_by_id
              FROM file_assets WHERE id=$1 AND workspace_id=$2 AND deleted_at IS NULL AND NOT is_deleted",
     )
     .bind(id)
     .bind(ws.workspace_id)
     .fetch_optional(&st.db)
     .await?;
-    let (attrs, uploaded, project, entity_type, created_by_id) = row.ok_or_else(ApiError::not_found)?;
+    let (attrs, uploaded, project, issue_id, comment_id, page_id, draft_issue_id, entity_type, created_by_id) =
+        row.ok_or_else(ApiError::not_found)?;
     if !assets::asset_project_accessible(&st.db, user.id, id, ws.workspace_id).await? {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
@@ -219,6 +230,10 @@ async fn lookup(
         assets::PermAsset {
             workspace_id: Some(ws.workspace_id),
             project_id: project,
+            issue_id,
+            comment_id,
+            page_id,
+            draft_issue_id,
             entity_type,
             created_by_id,
         },
@@ -250,7 +265,7 @@ async fn update(
     api_key(&headers)?;
     let _ = body;
     let (_, _, perm, ws_role) = lookup(&st, &user, &slug, id).await?;
-    if !assets::can_modify_file_asset(&st.db, &user, ws_role, &perm).await? {
+    if !assets::can_modify_file_asset(&st.db, user.id, ws_role, &perm).await? {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
             json!({"error": "You don't have the required permissions."}),

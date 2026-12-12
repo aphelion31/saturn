@@ -398,11 +398,15 @@ async fn create_workspace_asset(
     if project_id.is_some()
         && !can_modify_file_asset(
             &st.db,
-            &user,
+            user.id,
             ws.role,
             &PermAsset {
                 workspace_id: Some(ws.workspace_id),
                 project_id,
+                issue_id: ids.issue_id,
+                comment_id: ids.comment_id,
+                page_id: ids.page_id,
+                draft_issue_id: ids.draft_issue_id,
                 entity_type: Some(entity_type.to_string()),
                 created_by_id: Some(user.id),
             },
@@ -744,24 +748,60 @@ async fn static_asset(
     serve(&st, &key, &attrs, false).await
 }
 
-/// Load an asset in this workspace the caller may modify (creator, or workspace admin).
+/// Load an asset in this workspace the caller may modify per `can_modify_file_asset`.
 async fn owned_asset(
     st: &AppState,
     ws: &WorkspaceCtx,
     asset_id: Uuid,
     project_id: Option<Uuid>,
 ) -> Result<(String, String, Uuid), ApiError> {
-    let row: Option<(String, String, Option<Uuid>)> = sqlx::query_as(
-        "SELECT asset, entity_type, created_by_id FROM file_assets
+    let row: Option<(String, String, PermAsset)> = sqlx::query_as::<
+        _,
+        (
+            String,
+            String,
+            Option<Uuid>,
+            Option<Uuid>,
+            Option<Uuid>,
+            Option<Uuid>,
+            Option<Uuid>,
+            Option<Uuid>,
+            Option<Uuid>,
+        ),
+    >(
+        "SELECT asset, entity_type, workspace_id, project_id, issue_id, comment_id, page_id, draft_issue_id, created_by_id
+         FROM file_assets
          WHERE id = $1 AND workspace_id = $2 AND ($3::uuid IS NULL OR project_id = $3) AND deleted_at IS NULL",
     )
     .bind(asset_id)
     .bind(ws.workspace_id)
     .bind(project_id)
     .fetch_optional(&st.db)
-    .await?;
-    let (key, entity_type, creator) = row.ok_or_else(ApiError::not_found)?;
-    if creator != Some(ws.user_id) && !ws.is_admin() {
+    .await?
+    .map(
+        |(asset, entity_type, workspace_id, project_id, issue_id, comment_id, page_id, draft_issue_id, created_by_id)| {
+            let et = entity_type.clone();
+            (
+                asset,
+                et,
+                PermAsset {
+                    workspace_id,
+                    project_id,
+                    issue_id,
+                    comment_id,
+                    page_id,
+                    draft_issue_id,
+                    entity_type: Some(entity_type),
+                    created_by_id,
+                },
+            )
+        },
+    );
+    let (key, entity_type, perm) = row.ok_or_else(ApiError::not_found)?;
+    if !asset_project_accessible(&st.db, ws.user_id, asset_id, ws.workspace_id).await? {
+        return Err(ApiError::forbidden());
+    }
+    if !can_modify_file_asset(&st.db, ws.user_id, ws.role, &perm).await? {
         return Err(ApiError::forbidden());
     }
     Ok((key, entity_type, asset_id))
@@ -774,7 +814,36 @@ async fn set_uploaded(st: &AppState, asset_id: Uuid, entity_type: &str, b: &Valu
         .execute(&st.db)
         .await?;
     crate::side_effects::spawn_asset_storage_metadata(st.clone(), asset_id);
-    // Point the owning entity at the new asset, as Plane's entity_asset_save does.
+    // Soft-delete replaced workspace logo / project cover strictly scoped to the same workspace/project/entity_type,
+    // then point the owning entity at the new asset, as Plane's entity_asset_save does.
+    match entity_type {
+        "WORKSPACE_LOGO" => {
+            sqlx::query(
+                "UPDATE file_assets SET is_deleted = true, deleted_at = now()
+                 WHERE id = (SELECT w.logo_asset_id FROM file_assets f JOIN workspaces w ON w.id = f.workspace_id WHERE f.id = $1)
+                   AND id <> $1
+                   AND workspace_id = (SELECT workspace_id FROM file_assets WHERE id = $1)
+                   AND entity_type = 'WORKSPACE_LOGO' AND deleted_at IS NULL",
+            )
+            .bind(asset_id)
+            .execute(&st.db)
+            .await?;
+        }
+        "PROJECT_COVER" => {
+            sqlx::query(
+                "UPDATE file_assets SET is_deleted = true, deleted_at = now()
+                 WHERE id = (SELECT p.cover_image_asset_id FROM file_assets f JOIN projects p ON p.id = f.project_id AND p.workspace_id = f.workspace_id WHERE f.id = $1)
+                   AND id <> $1
+                   AND workspace_id = (SELECT workspace_id FROM file_assets WHERE id = $1)
+                   AND project_id = (SELECT project_id FROM file_assets WHERE id = $1)
+                   AND entity_type = 'PROJECT_COVER' AND deleted_at IS NULL",
+            )
+            .bind(asset_id)
+            .execute(&st.db)
+            .await?;
+        }
+        _ => {}
+    }
     let sql = match entity_type {
         "WORKSPACE_LOGO" => {
             "UPDATE workspaces w SET logo_asset_id = f.id, logo = '' FROM file_assets f WHERE f.id = $1 AND w.id = f.workspace_id"
@@ -1020,17 +1089,16 @@ async fn restore_asset(
     Path((slug, id)): Path<(String, Uuid)>,
 ) -> ApiResult<StatusCode> {
     let ws = require_workspace(&st.db, &user, &slug).await?;
-    let row: Option<(Option<Uuid>, Option<Uuid>)> =
-        sqlx::query_as("SELECT created_by_id, project_id FROM file_assets WHERE id = $1 AND workspace_id = $2")
-            .bind(id)
-            .bind(ws.workspace_id)
-            .fetch_optional(&st.db)
-            .await?;
-    let (creator, project) = row.ok_or_else(ApiError::not_found)?;
-    if let Some(project) = project {
-        require_project(&st.db, &user, &slug, project).await?;
-    }
-    if creator != Some(user.id) && !ws.is_admin() {
+    let perm: Option<PermAsset> = sqlx::query_as(
+        "SELECT workspace_id, project_id, issue_id, comment_id, page_id, draft_issue_id, entity_type, created_by_id
+         FROM file_assets WHERE id = $1 AND workspace_id = $2",
+    )
+    .bind(id)
+    .bind(ws.workspace_id)
+    .fetch_optional(&st.db)
+    .await?;
+    let perm = perm.ok_or_else(ApiError::not_found)?;
+    if !can_modify_file_asset(&st.db, user.id, ws.role, &perm).await? {
         return Err(ApiError::forbidden());
     }
     sqlx::query("UPDATE file_assets SET is_deleted = false, deleted_at = NULL WHERE id = $1 AND workspace_id = $2")
@@ -1190,8 +1258,8 @@ async fn bulk_assets(
              WHERE id = (
                  SELECT id FROM file_assets
                  WHERE id = ANY($1) AND workspace_id = $2 AND created_by_id = $3
-                   AND (project_id IS NULL OR project_id = $4) AND deleted_at IS NULL
-                   AND {BULK_OWNED_FILTER}
+                   AND (project_id IS NULL OR project_id = $4) AND entity_type = 'PROJECT_COVER'
+                   AND deleted_at IS NULL AND {BULK_OWNED_FILTER}
                  ORDER BY created_at LIMIT 1
              )
              RETURNING id"
@@ -1521,40 +1589,77 @@ pub(crate) async fn require_workspace_by_id(
 pub(crate) struct PermAsset {
     pub(crate) workspace_id: Option<Uuid>,
     pub(crate) project_id: Option<Uuid>,
+    pub(crate) issue_id: Option<Uuid>,
+    pub(crate) comment_id: Option<Uuid>,
+    pub(crate) page_id: Option<Uuid>,
+    pub(crate) draft_issue_id: Option<Uuid>,
     pub(crate) entity_type: Option<String>,
     pub(crate) created_by_id: Option<Uuid>,
 }
 
+async fn get_owning_project_ids(db: &sqlx::PgPool, asset: &PermAsset) -> Result<Vec<Uuid>, ApiError> {
+    if asset.issue_id.is_none() && asset.comment_id.is_none() && asset.page_id.is_none() {
+        return Ok(vec![]);
+    }
+    // Mirrors Django's `.all_objects` (no deleted_at filter so soft-deleted parents still scope the asset).
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT pid FROM (
+            SELECT project_id AS pid FROM issues WHERE id = $1
+            UNION
+            SELECT project_id AS pid FROM issue_comments WHERE id = $2
+            UNION
+            SELECT project_id AS pid FROM project_pages WHERE page_id = $3
+        ) t WHERE pid IS NOT NULL",
+    )
+    .bind(asset.issue_id)
+    .bind(asset.comment_id)
+    .bind(asset.page_id)
+    .fetch_all(db)
+    .await?;
+    Ok(ids)
+}
+
 pub(crate) async fn can_modify_file_asset(
     db: &sqlx::PgPool,
-    user: &CurrentUser,
+    user_id: Uuid,
     workspace_role: i16,
     asset: &PermAsset,
 ) -> Result<bool, ApiError> {
     if asset.entity_type.as_deref() == Some("WORKSPACE_LOGO") {
         return Ok(workspace_role >= ADMIN);
     }
+    if asset.draft_issue_id.is_some()
+        || matches!(
+            asset.entity_type.as_deref(),
+            Some("DRAFT_ISSUE_ATTACHMENT" | "DRAFT_ISSUE_DESCRIPTION")
+        )
+    {
+        return Ok(asset.created_by_id == Some(user_id));
+    }
+    let project_ids = if let Some(pid) = asset.project_id {
+        vec![pid]
+    } else {
+        get_owning_project_ids(db, asset).await?
+    };
     let mut role = Some(workspace_role);
-    if let (Some(ws_id), Some(project_id)) = (asset.workspace_id, asset.project_id) {
-        let pm_role: Option<(i16,)> = sqlx::query_as(
-            "SELECT role FROM project_members
-             WHERE workspace_id = $1 AND project_id = $2 AND member_id = $3 AND is_active AND deleted_at IS NULL",
+    if !project_ids.is_empty()
+        && let Some(ws_id) = asset.workspace_id
+    {
+        let pm_role: Option<i16> = sqlx::query_scalar(
+            "SELECT MAX(role) FROM project_members
+             WHERE workspace_id = $1 AND project_id = ANY($2) AND member_id = $3 AND is_active AND deleted_at IS NULL",
         )
         .bind(ws_id)
-        .bind(project_id)
-        .bind(user.id)
-        .fetch_optional(db)
+        .bind(&project_ids)
+        .bind(user_id)
+        .fetch_one(db)
         .await?;
-        role = match pm_role {
-            Some(_) if workspace_role >= ADMIN => Some(ADMIN),
-            Some((r,)) => Some(r),
-            None => None,
-        };
+        role = pm_role.map(|r| if workspace_role >= ADMIN { ADMIN } else { r });
         if asset.entity_type.as_deref() == Some("PROJECT_COVER") {
             return Ok(role == Some(ADMIN));
         }
     }
-    if asset.created_by_id == Some(user.id) && role.is_some() {
+    if asset.created_by_id == Some(user_id) && role.is_some() {
         return Ok(true);
     }
     if asset.entity_type.as_deref() == Some("ISSUE_ATTACHMENT") {
@@ -1816,12 +1921,14 @@ async fn legacy_delete_workspace_asset(
     .fetch_optional(&st.db)
     .await?;
     let (asset_id, _) = asset.ok_or_else(ApiError::not_found)?;
-    let perm: PermAsset =
-        sqlx::query_as("SELECT workspace_id, project_id, entity_type, created_by_id FROM file_assets WHERE id = $1")
-            .bind(asset_id)
-            .fetch_one(&st.db)
-            .await?;
-    if !can_modify_file_asset(&st.db, &user, ws.role, &perm).await? {
+    let perm: PermAsset = sqlx::query_as(
+        "SELECT workspace_id, project_id, issue_id, comment_id, page_id, draft_issue_id, entity_type, created_by_id
+         FROM file_assets WHERE id = $1",
+    )
+    .bind(asset_id)
+    .fetch_one(&st.db)
+    .await?;
+    if !can_modify_file_asset(&st.db, user.id, ws.role, &perm).await? {
         return Err(ApiError::forbidden());
     }
     soft_delete(&st, asset_id, perm.entity_type.as_deref().unwrap_or("")).await?;
@@ -1840,30 +1947,41 @@ async fn legacy_restore_workspace_asset(
         return Err(ApiError::bad("Invalid asset key"));
     }
     let full_key = format!("{workspace_id}/{clean_key}");
-    let asset: Option<(Uuid, PermAsset)> =
-        sqlx::query_as::<_, (Uuid, Option<Uuid>, Option<Uuid>, Option<String>, Option<Uuid>)>(
-            "SELECT id, workspace_id, project_id, entity_type, created_by_id FROM file_assets
+    #[derive(sqlx::FromRow)]
+    struct LegacyRestoreRow {
+        id: Uuid,
+        workspace_id: Option<Uuid>,
+        project_id: Option<Uuid>,
+        issue_id: Option<Uuid>,
+        comment_id: Option<Uuid>,
+        page_id: Option<Uuid>,
+        draft_issue_id: Option<Uuid>,
+        entity_type: Option<String>,
+        created_by_id: Option<Uuid>,
+    }
+    let row: Option<LegacyRestoreRow> = sqlx::query_as(
+        "SELECT id, workspace_id, project_id, issue_id, comment_id, page_id, draft_issue_id, entity_type, created_by_id
+         FROM file_assets
          WHERE (asset = $1 OR asset = $2) AND workspace_id = $3",
-        )
-        .bind(&full_key)
-        .bind(clean_key)
-        .bind(workspace_id)
-        .fetch_optional(&st.db)
-        .await?
-        .map(|(id, workspace_id, project_id, entity_type, created_by_id)| {
-            (
-                id,
-                PermAsset {
-                    workspace_id,
-                    project_id,
-                    entity_type,
-                    created_by_id,
-                },
-            )
-        });
-
-    let (asset_id, perm) = asset.ok_or_else(ApiError::not_found)?;
-    if !can_modify_file_asset(&st.db, &user, ws.role, &perm).await? {
+    )
+    .bind(&full_key)
+    .bind(clean_key)
+    .bind(workspace_id)
+    .fetch_optional(&st.db)
+    .await?;
+    let row = row.ok_or_else(ApiError::not_found)?;
+    let asset_id = row.id;
+    let perm = PermAsset {
+        workspace_id: row.workspace_id,
+        project_id: row.project_id,
+        issue_id: row.issue_id,
+        comment_id: row.comment_id,
+        page_id: row.page_id,
+        draft_issue_id: row.draft_issue_id,
+        entity_type: row.entity_type,
+        created_by_id: row.created_by_id,
+    };
+    if !can_modify_file_asset(&st.db, user.id, ws.role, &perm).await? {
         return Err(ApiError::forbidden());
     }
     sqlx::query("UPDATE file_assets SET is_deleted = false, deleted_at = NULL, updated_at = now() WHERE id = $1 AND workspace_id = $2")

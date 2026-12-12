@@ -150,11 +150,46 @@ async fn retrieve(State(st): State<AppState>, user: CurrentUser, Path(slug): Pat
     .await
 }
 
+async fn validate_workspace_logo_asset(
+    db: &sqlx::PgPool,
+    workspace_id: Option<Uuid>,
+    body: &Value,
+) -> Result<(bool, Option<Uuid>), ApiError> {
+    let Some(val) = body.get("logo_asset") else {
+        return Ok((false, None));
+    };
+    if val.is_null() {
+        return Ok((true, None));
+    }
+    let Some(ws_id) = workspace_id else {
+        return Err(ApiError::bad_body(json!({"logo_asset": ["Invalid asset."]})));
+    };
+    let Some(asset_id) = val.as_str().and_then(|s| Uuid::parse_str(s).ok()) else {
+        return Err(ApiError::bad_body(json!({"logo_asset": ["Invalid asset."]})));
+    };
+    let valid: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM file_assets
+            WHERE id = $1 AND workspace_id = $2
+              AND entity_type = 'WORKSPACE_LOGO' AND deleted_at IS NULL AND NOT is_deleted
+        )",
+    )
+    .bind(asset_id)
+    .bind(ws_id)
+    .fetch_one(db)
+    .await?;
+    if !valid {
+        return Err(ApiError::bad_body(json!({"logo_asset": ["Invalid asset."]})));
+    }
+    Ok((true, Some(asset_id)))
+}
+
 async fn create(
     State(st): State<AppState>,
     user: CurrentUser,
     Json(b): Json<Value>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
+    validate_workspace_logo_asset(&st.db, None, &b).await?;
     let disabled: Option<(Option<String>,)> = sqlx::query_as(
         "SELECT value FROM instance_configurations WHERE key = 'DISABLE_WORKSPACE_CREATION' AND deleted_at IS NULL",
     )
@@ -212,6 +247,7 @@ async fn update(
     let ws = require_workspace(&st.db, &user, &slug).await?;
     ws.require(&[ADMIN])?;
     crate::users::validate_timezone(&st.db, &b, "timezone").await?;
+    let (has_logo_asset, logo_asset_id) = validate_workspace_logo_asset(&st.db, Some(ws.workspace_id), &b).await?;
     if let Some(n) = s(&b, "name")
         && (n.trim().is_empty() || n.chars().count() > 80)
     {
@@ -219,7 +255,9 @@ async fn update(
     }
     json_row(
         sqlx::query_scalar(&format!(
-            "UPDATE workspaces w SET name = COALESCE($2, name), logo = COALESCE($3, logo),
+            "UPDATE workspaces w SET name = COALESCE($2, name),
+                logo = CASE WHEN $9 AND $10 IS NULL THEN '' ELSE COALESCE($3, logo) END,
+                logo_asset_id = CASE WHEN $9 THEN $10 ELSE logo_asset_id END,
                 organization_size = COALESCE($4, organization_size), timezone = COALESCE($5, timezone),
                 background_color = COALESCE($6, background_color), updated_at = now(), updated_by_id = $7
              WHERE w.id = $1 AND w.deleted_at IS NULL
@@ -232,7 +270,9 @@ async fn update(
         .bind(s(&b, "timezone"))
         .bind(s(&b, "background_color"))
         .bind(user.id)
-        .bind(ws.role),
+        .bind(ws.role)
+        .bind(has_logo_asset)
+        .bind(logo_asset_id),
         &st.db,
     )
     .await
