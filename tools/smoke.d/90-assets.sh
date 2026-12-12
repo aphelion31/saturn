@@ -168,5 +168,49 @@ if [ -n "${ISSUE_ID:-}" ]; then
   psql "$DB_ASSETS" -Atc "DELETE FROM api_tokens WHERE user_id='$OUTSIDER_UID'; DELETE FROM workspace_members WHERE member_id='$OUTSIDER_UID'; DELETE FROM profiles WHERE user_id='$OUTSIDER_UID'; DELETE FROM user_notification_preferences WHERE user_id='$OUTSIDER_UID'; DELETE FROM users WHERE id='$OUTSIDER_UID'" >/dev/null
   call DELETE "/api/assets/v2/workspaces/$SLUG/$DERIVED_ASSET/"
   echo "✔ Plane #10427: legacy asset with NULL project_id enforces derived project membership"
+
+  # Plane #10585: legacy asset project guest denied, non-creator member restore allowed, foreign draft asset denied
+  LEGACY_TOK="asset-leg-tok-$RANDOM-$RANDOM"
+  LEGACY_UID=$(psql "$DB_ASSETS" -At -v ON_ERROR_STOP=1 -v admin="$EMAIL" -v ws="$WS_ID" -v proj="$PROJECT" -v tok="$LEGACY_TOK" <<< "
+    WITH u AS (
+      INSERT INTO users (id, email, username, password, display_name, token, is_active, last_login_medium, token_updated_at)
+      SELECT gen_random_uuid(), 'legmem-'||gen_random_uuid()::text||'@example.com', gen_random_uuid()::text, password, 'LegMem', gen_random_uuid()::text, true, 'email', now()
+      FROM users WHERE email=:'admin' RETURNING id
+    ),
+    wm AS (INSERT INTO workspace_members (id, workspace_id, member_id, role, is_active, created_at, updated_at) SELECT gen_random_uuid(), :'ws', u.id, 15, true, now(), now() FROM u),
+    pm AS (INSERT INTO project_members (id, workspace_id, project_id, member_id, role, is_active, view_props, default_props, preferences, sort_order) SELECT gen_random_uuid(), :'ws', :'proj'::uuid, u.id, 5, true, '{}', '{}', '{}', 65535 FROM u),
+    at AS (INSERT INTO api_tokens (id, token, label, user_type, user_id, workspace_id, is_active, created_at, updated_at) SELECT gen_random_uuid(), :'tok', 'legmem', 0, u.id, :'ws', true, now(), now() FROM u)
+    SELECT id FROM u
+  " | head -1)
+  call POST "/api/assets/v2/workspaces/$SLUG/" "{\"entity_type\":\"ISSUE_DESCRIPTION\",\"entity_identifier\":\"$ISSUE_ID\",\"name\":\"legacy_10585.png\",\"type\":\"image/png\",\"size\":10}"
+  LEG_ASSET=$(field '.asset_id')
+  L_TOK=$(field '.upload_data.fields.token')
+  curl -s -o /dev/null -F "token=$L_TOK" -F "file=@-;filename=legacy_10585.png" "$BASE/api/assets/v2/upload/$LEG_ASSET/" <<< "leg"
+  call PATCH "/api/assets/v2/workspaces/$SLUG/$LEG_ASSET/" '{}'
+  psql "$DB_ASSETS" -X -q -c "UPDATE file_assets SET project_id = NULL WHERE id = '$LEG_ASSET'"
+  [[ $(curl -s -H "X-Api-Key: $LEGACY_TOK" -o /dev/null -w '%{http_code}' "$BASE/api/assets/v2/workspaces/$SLUG/$LEG_ASSET/") == 403 ]] \
+    || { echo "✖ Plane #10585: project guest accessed legacy issue asset" >&2; exit 1; }
+  psql "$DB_ASSETS" -X -q -c "UPDATE project_members SET role = 15 WHERE member_id = '$LEGACY_UID'"
+  call DELETE "/api/assets/v2/workspaces/$SLUG/$LEG_ASSET/"
+  [[ $(curl -s -X POST -H "X-Api-Key: $LEGACY_TOK" -o /dev/null -w '%{http_code}' "$BASE/api/assets/v2/workspaces/$SLUG/restore/$LEG_ASSET/") == 204 ]] \
+    || { echo "✖ Plane #10585: non-creator project member restore failed" >&2; exit 1; }
+  call DELETE "/api/assets/v2/workspaces/$SLUG/$LEG_ASSET/"
+  DRAFT_ID=$(psql "$DB_ASSETS" -At -v ON_ERROR_STOP=1 -v ws="$WS_ID" -v proj="$PROJECT" -v admin="$EMAIL" <<< "
+    INSERT INTO draft_issues (id, workspace_id, project_id, name, description_json, description_html, priority, sort_order, created_by_id, created_at, updated_at)
+    SELECT gen_random_uuid(), :'ws', :'proj'::uuid, 'DraftAssetScope', '{}'::jsonb, '<p></p>', 'none', 65535, u.id, now(), now()
+    FROM users u WHERE u.email=:'admin' RETURNING id
+  " | head -1)
+  call POST "/api/assets/v2/workspaces/$SLUG/" "{\"entity_type\":\"DRAFT_ISSUE_DESCRIPTION\",\"entity_identifier\":\"$DRAFT_ID\",\"name\":\"draft.png\",\"type\":\"image/png\",\"size\":10}"
+  DR_ASSET=$(field '.asset_id')
+  DR_TOK=$(field '.upload_data.fields.token')
+  curl -s -o /dev/null -F "token=$DR_TOK" -F "file=@-;filename=draft.png" "$BASE/api/assets/v2/upload/$DR_ASSET/" <<< "dr"
+  call PATCH "/api/assets/v2/workspaces/$SLUG/$DR_ASSET/" '{}'
+  [[ $(curl -s -X DELETE -H "X-Api-Key: $LEGACY_TOK" -o /dev/null -w '%{http_code}' "$BASE/api/assets/v2/workspaces/$SLUG/$DR_ASSET/") == 403 ]] \
+    || { echo "✖ Plane #10585: non-creator deleted foreign draft asset" >&2; exit 1; }
+  call DELETE "/api/assets/v2/workspaces/$SLUG/$DR_ASSET/"
+  [[ $(curl -s -X POST -H "X-Api-Key: $LEGACY_TOK" -o /dev/null -w '%{http_code}' "$BASE/api/assets/v2/workspaces/$SLUG/restore/$DR_ASSET/") == 403 ]] \
+    || { echo "✖ Plane #10585: non-creator restored foreign draft asset" >&2; exit 1; }
+  psql "$DB_ASSETS" -Atc "DELETE FROM file_assets WHERE id IN ('$LEG_ASSET','$DR_ASSET'); DELETE FROM draft_issues WHERE id='$DRAFT_ID'; DELETE FROM api_tokens WHERE user_id='$LEGACY_UID'; DELETE FROM project_members WHERE member_id='$LEGACY_UID'; DELETE FROM workspace_members WHERE member_id='$LEGACY_UID'" >/dev/null
+  echo "✔ Plane #10585: legacy & draft asset creator/member/guest isolation verified"
 fi
 

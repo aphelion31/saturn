@@ -155,7 +155,8 @@ where
 }
 
 async fn resolve_user(st: &AppState, parts: &Parts) -> Result<Option<CurrentUser>, ApiError> {
-    if let Some(key) = parts.headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+    let admin = parts.uri.path().contains("instances");
+    if !admin && let Some(key) = parts.headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
         let row: Option<(Uuid, String)> = sqlx::query_as(
             "SELECT u.id, COALESCE(u.email,'') FROM api_tokens t JOIN users u ON u.id = t.user_id
              WHERE t.token = $1 AND t.is_active AND t.deleted_at IS NULL AND u.is_active
@@ -176,7 +177,6 @@ async fn resolve_user(st: &AppState, parts: &Parts) -> Result<Option<CurrentUser
         }
         return Ok(None);
     }
-    let admin = parts.uri.path().contains("instances");
     let name = if admin {
         crate::session::ADMIN_COOKIE
     } else {
@@ -185,7 +185,7 @@ async fn resolve_user(st: &AppState, parts: &Parts) -> Result<Option<CurrentUser
     let Some(key) = crate::session::cookie(&parts.headers, name) else {
         return Ok(None);
     };
-    let Some(user_id) = crate::session::load(st, &key).await? else {
+    let Some(user_id) = crate::session::load(st, &key, admin).await? else {
         return Ok(None);
     };
     let row: Option<(Uuid, String)> =
@@ -490,6 +490,15 @@ pub(crate) fn is_numeric_estimate(value: &str) -> bool {
     digits > 0
 }
 
+/// Plane `validate_reaction_value`: dash-separated 1..=7-digit decimal emoji code points, max 255 bytes.
+pub(crate) fn is_valid_reaction(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 255
+        && value
+            .split('-')
+            .all(|seg| (1..=7).contains(&seg.len()) && seg.bytes().all(|b| b.is_ascii_digit()))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -568,5 +577,28 @@ mod tests {
             super::format_in_tz("2026-01-15T00:00:01Z", Some("Invalid/Zone")),
             "2026-01-15T00:00:01+00:00"
         );
+    }
+
+    #[test]
+    fn reaction_allowlist_validation() {
+        for ok in ["128077", "128104-8205-128187", "0", "1234567"] {
+            assert!(super::is_valid_reaction(ok), "expected valid reaction: {ok:?}");
+        }
+        let too_long = "1".repeat(256);
+        for bad in [
+            "constructor",
+            "__proto__",
+            "toString",
+            "",
+            "12a",
+            "1-",
+            "-1",
+            "1--2",
+            "12345678",
+            "1f44d",
+            too_long.as_str(),
+        ] {
+            assert!(!super::is_valid_reaction(bad), "expected invalid reaction: {bad:?}");
+        }
     }
 }

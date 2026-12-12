@@ -24,6 +24,39 @@ loc=$(curl -s -o /dev/null -w '%{redirect_url}' -d 'password=Saturn-rocks-2027&c
 status=$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" -H 'content-type: application/json' -d '{"old_password":"wrong","new_password":"Saturn-rocks-2027"}' "$BASE/auth/change-password/")
 [[ "$status" == 400 ]] || { echo "wrong password returned $status" >&2; exit 1; }
 
+# Plane #10533: claiming unverified password account via magic sign-in or password reset revokes old password, sessions & API tokens
+claim_email="claim-$RANDOM-$RANDOM@example.com"
+claim_jar=$(mktemp)
+curl -s -o /dev/null -c "$claim_jar" -d "email=$claim_email&password=ClaimPass-2026!" "$BASE/auth/sign-up/"
+claim_uid=$(psql "${DATABASE_URL:-postgres://localhost/saturn}" -Atc "SELECT id FROM users WHERE email = '$claim_email'")
+[[ -n "$claim_uid" ]] || { echo "✖ Plane #10533: sign-up user not created" >&2; exit 1; }
+psql "${DATABASE_URL:-postgres://localhost/saturn}" -X -q -c "UPDATE users SET is_email_verified = false WHERE id = '$claim_uid'"
+claim_tok=$(curl -fsS -b "$claim_jar" -H 'content-type: application/json' -d '{"label":"unverified-tok"}' "$BASE/api/users/api-tokens/" | jq -r '.token')
+[[ -n "$claim_tok" && "$claim_tok" != "null" ]] || { echo "✖ Plane #10533: token create failed" >&2; exit 1; }
+curl -fsS -H 'content-type: application/json' -d '{"email":"'"$claim_email"'"}' "$BASE/auth/magic-generate/" >/dev/null
+claim_code=$(psql "${DATABASE_URL:-postgres://localhost/saturn}" -Atc "SELECT token FROM saturn_magic_codes WHERE key = 'magic_$claim_email'")
+claim_magic_jar=$(mktemp)
+loc=$(curl -s -o /dev/null -w '%{redirect_url}' -c "$claim_magic_jar" -d "email=$claim_email&code=$claim_code" "$BASE/auth/magic-sign-in/")
+[[ "$loc" != *error_code* ]] || { echo "✖ Plane #10533: magic claim failed -> $loc" >&2; exit 1; }
+old_pw_loc=$(curl -s -o /dev/null -w '%{redirect_url}' -d "email=$claim_email&password=ClaimPass-2026!" "$BASE/auth/sign-in/")
+[[ "$old_pw_loc" == *error_code=5065* ]] || { echo "✖ Plane #10533: old password still accepted -> $old_pw_loc" >&2; exit 1; }
+[[ $(curl -s -o /dev/null -w '%{http_code}' -b "$claim_jar" "$BASE/api/users/me/") == 401 ]] || { echo "✖ Plane #10533: old session not revoked" >&2; exit 1; }
+[[ $(curl -s -o /dev/null -w '%{http_code}' -H "X-Api-Key: $claim_tok" "$BASE/api/users/me/") == 401 ]] || { echo "✖ Plane #10533: old API token not revoked" >&2; exit 1; }
+curl -fsS -b "$claim_magic_jar" "$BASE/api/users/api-tokens/" | jq -e 'any(.[]; .label=="unverified-tok" and .is_active==false)' >/dev/null \
+  || { echo "✖ Plane #10533: API token not marked inactive" >&2; exit 1; }
+psql "${DATABASE_URL:-postgres://localhost/saturn}" -X -q -c "UPDATE users SET is_email_verified = false WHERE id = '$claim_uid'"
+claim_tok2=$(curl -fsS -b "$claim_magic_jar" -H 'content-type: application/json' -d '{"label":"unverified-reset-tok"}' "$BASE/api/users/api-tokens/" | jq -r '.token')
+curl -fsS -H 'content-type: application/json' -d '{"email":"'"$claim_email"'"}' "$BASE/auth/forgot-password/" >/dev/null
+rtok=$(psql "${DATABASE_URL:-postgres://localhost/saturn}" -Atc "SELECT token FROM saturn_magic_codes WHERE key = 'reset:$claim_uid'")
+uidb64=$(printf '%s' "$claim_uid" | base64 | tr -d '=\n' | tr '+/' '-_')
+reset_loc=$(curl -s -o /dev/null -w '%{redirect_url}' -d "password=ResetPass-2026!&confirm_password=ResetPass-2026!" "$BASE/auth/reset-password/$uidb64/$rtok/")
+[[ "$reset_loc" == *success=True* ]] || { echo "✖ Plane #10533: reset failed -> $reset_loc" >&2; exit 1; }
+[[ $(curl -s -o /dev/null -w '%{http_code}' -b "$claim_magic_jar" "$BASE/api/users/me/") == 401 ]] || { echo "✖ Plane #10533: reset did not revoke session" >&2; exit 1; }
+[[ $(curl -s -o /dev/null -w '%{http_code}' -H "X-Api-Key: $claim_tok2" "$BASE/api/users/me/") == 401 ]] || { echo "✖ Plane #10533: reset did not revoke API token" >&2; exit 1; }
+rm -f "$claim_jar" "$claim_magic_jar"
+psql "${DATABASE_URL:-postgres://localhost/saturn}" -X -q -c "DELETE FROM api_tokens WHERE user_id='$claim_uid'; DELETE FROM profiles WHERE user_id='$claim_uid'; DELETE FROM user_notification_preferences WHERE user_id='$claim_uid'; DELETE FROM users WHERE id='$claim_uid'"
+echo '✔ Plane #10533: unverified account claim revokes password, sessions & API tokens'
+
 # Plane #10448: invalid uid/token + reset-password redirect throttling across app and space
 for reset_path in /auth/reset-password/ /auth/spaces/reset-password/; do
   res=$(curl -s -o /dev/null -w '%{http_code}\n%{redirect_url}' -d 'password=a-Much-Stronger-Pass-2024!' "$BASE${reset_path}MQ/invalid-token/")

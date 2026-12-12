@@ -21,7 +21,7 @@ use std::sync::{
 
 const MAX_LOGGED_CHARS: usize = 10 * 1024;
 const MAX_BUFFER_BYTES: usize = 16 * 1024 * 1024;
-const SENSITIVE: [&str; 3] = ["x-api-key", "authorization", "cookie"];
+const SENSITIVE: [&str; 4] = ["x-api-key", "authorization", "cookie", "live-server-secret-key"];
 
 pub async fn log_api_requests(State(st): State<AppState>, mut req: Request, next: Next) -> Response {
     let Some(key) = req
@@ -43,11 +43,7 @@ pub async fn log_api_requests(State(st): State<AppState>, mut req: Request, next
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.chars().take(512).collect::<String>());
-    let ip = req
-        .headers()
-        .get("x-saturn-peer")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+    let ip = crate::auth::client_ip_opt(req.headers());
 
     // Buffer the body so it can be logged and still forwarded without losing >10KB payloads.
     let (parts, body) = req.into_parts();

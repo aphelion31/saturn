@@ -12,14 +12,18 @@ fn signature(secret: &str, body: &[u8]) -> String {
     hex::encode(mac.finalize().into_bytes())
 }
 
+pub(crate) const WEBHOOK_TIME_LIMIT: Duration = Duration::from_secs(120);
+
 pub(crate) async fn pinned_client(raw: &str, timeout: Duration) -> Result<reqwest::Client, String> {
     let url = url::Url::parse(raw).map_err(|e| e.to_string())?;
     if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
         return Err("invalid URL".into());
     }
     let host = url.host_str().ok_or("missing host")?;
-    let addresses: Vec<_> = tokio::net::lookup_host((host, url.port_or_known_default().ok_or("missing port")?))
+    let port = url.port_or_known_default().ok_or("missing port")?;
+    let addresses: Vec<_> = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
         .await
+        .map_err(|_| "DNS lookup timed out".to_string())?
         .map_err(|e| e.to_string())?
         .collect();
     if addresses.is_empty()
@@ -144,6 +148,53 @@ pub fn emit(st: &AppState, workspace_id: Uuid, event: &str, action: &str, payloa
     emit_with_changes(st, workspace_id, event, action, payload, actor, vec![]);
 }
 
+async fn deliver_attempt(
+    url: &str,
+    delivery: &str,
+    event: &str,
+    sig: &str,
+    body: &str,
+) -> (bool, bool, String, String, String) {
+    let resolved = pinned_client(url, Duration::from_secs(30)).await;
+    let rejected = resolved.is_err();
+    let result = match resolved {
+        Ok(client) => client
+            .post(url)
+            .header("Content-Type", "application/json")
+            .header("User-Agent", "Autopilot")
+            .header("X-Plane-Delivery", delivery)
+            .header("X-Plane-Event", event)
+            .header("X-Plane-Signature", sig)
+            .body(body.to_owned())
+            .send()
+            .await
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(e),
+    };
+    let failed = result.is_err();
+    let (status, response_headers, response_body) = match result {
+        Ok(mut r) => {
+            let status = r.status().as_u16().to_string();
+            let headers = format!("{:?}", r.headers());
+            let (bytes, truncated) = read_capped_body(&mut r, 10 * 1024, Duration::from_secs(30)).await;
+            let mut text = String::from_utf8_lossy(&bytes).into_owned();
+            if truncated {
+                text.push_str("... [truncated]");
+            }
+            (status, headers, text)
+        }
+        Err(e) => (if rejected { "400" } else { "500" }.to_string(), String::new(), e),
+    };
+    (failed, rejected, status, response_headers, response_body)
+}
+
+async fn run_with_limit<F, T>(limit: Duration, fut: F) -> Result<T, ()>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::time::timeout(limit, fut).await.map_err(|_| ())
+}
+
 pub fn emit_with_changes(
     st: &AppState,
     workspace_id: Uuid,
@@ -199,36 +250,22 @@ pub fn emit_with_changes(
                     let delivery = Uuid::new_v4().to_string();
                     let sig = signature(&secret, body.as_bytes());
                     let headers = json!({"Content-Type":"application/json","User-Agent":"Autopilot","X-Plane-Delivery":delivery,"X-Plane-Event":event,"X-Plane-Signature":sig}).to_string();
-                    let resolved = pinned_client(&url, Duration::from_secs(30)).await;
-                    let rejected = resolved.is_err();
-                    let result = match resolved {
-                        Ok(client) => client
-                            .post(&url)
-                            .header("Content-Type", "application/json")
-                            .header("User-Agent", "Autopilot")
-                            .header("X-Plane-Delivery", &delivery)
-                            .header("X-Plane-Event", &event)
-                            .header("X-Plane-Signature", &sig)
-                            .body(body.clone())
-                            .send()
-                            .await
-                            .map_err(|e| e.to_string()),
-                        Err(e) => Err(e),
-                    };
-                    let failed = result.is_err();
-                    let (status, response_headers, response_body) = match result {
-                        Ok(mut r) => {
-                            let status = r.status().as_u16().to_string();
-                            let headers = format!("{:?}", r.headers());
-                            let (bytes, truncated) = read_capped_body(&mut r, 10 * 1024, Duration::from_secs(30)).await;
-                            let mut text = String::from_utf8_lossy(&bytes).into_owned();
-                            if truncated {
-                                text.push_str("... [truncated]");
-                            }
-                            (status, headers, text)
-                        }
-                        Err(e) => (if rejected { "400" } else { "500" }.to_string(), String::new(), e),
-                    };
+                    let (failed, rejected, status, response_headers, response_body) =
+                        match run_with_limit(
+                            WEBHOOK_TIME_LIMIT,
+                            deliver_attempt(&url, &delivery, &event, &sig, &body),
+                        )
+                        .await
+                        {
+                            Ok(res) => res,
+                            Err(()) => (
+                                true,
+                                false,
+                                "500".to_string(),
+                                String::new(),
+                                "webhook delivery timed out".to_string(),
+                            ),
+                        };
                     if let Err(e) = sqlx::query("INSERT INTO webhook_logs (id, workspace_id, webhook, event_type, request_method, request_headers, request_body, response_status, response_headers, response_body, retry_count) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
                     .bind(Uuid::new_v4()).bind(workspace_id).bind(id).bind(&event).bind(&action).bind(&headers).bind(&body).bind(status).bind(response_headers).bind(response_body).bind(retry).execute(&st.db).await { tracing::warn!(error=%e, "webhook log failed"); }
                     if !failed || rejected {
@@ -292,5 +329,11 @@ mod tests {
             assert!(crate::workspaces::blocked_ip(ip.parse::<std::net::IpAddr>().unwrap()));
         }
         assert!(!crate::workspaces::blocked_ip("8.8.8.8".parse().unwrap()));
+    }
+    #[tokio::test]
+    async fn webhook_time_limit_enforced() {
+        assert_eq!(WEBHOOK_TIME_LIMIT, Duration::from_secs(120));
+        let res: Result<(), ()> = run_with_limit(Duration::from_millis(10), std::future::pending()).await;
+        assert!(res.is_err());
     }
 }

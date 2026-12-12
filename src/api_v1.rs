@@ -294,13 +294,17 @@ async fn update_project(
     let lead_id = uuid_of(&b, "project_lead");
     let has_assignee = b.get("default_assignee").is_some();
     let assignee_id = uuid_of(&b, "default_assignee");
+    let intake_view = b.get("intake_view").and_then(Value::as_bool);
 
-    let row = sqlx::query(
+    let mut tx = st.db.begin().await?;
+    let proj_name: Option<String> = sqlx::query_scalar(
         "UPDATE projects SET name=COALESCE($3,name), description=COALESCE($4,description),
             project_lead_id=CASE WHEN $5 THEN $6 ELSE project_lead_id END,
             default_assignee_id=CASE WHEN $7 THEN $8 ELSE default_assignee_id END,
+            intake_view=COALESCE($10, intake_view),
             updated_by_id=$9, updated_at=now()
-         WHERE id=$1 AND workspace_id=$2 AND deleted_at IS NULL AND archived_at IS NULL",
+         WHERE id=$1 AND workspace_id=$2 AND deleted_at IS NULL AND archived_at IS NULL
+         RETURNING name",
     )
     .bind(id)
     .bind(p.workspace_id())
@@ -311,11 +315,26 @@ async fn update_project(
     .bind(has_assignee)
     .bind(assignee_id)
     .bind(user.id)
-    .execute(&st.db)
+    .bind(intake_view)
+    .fetch_optional(&mut *tx)
     .await?;
-    if row.rows_affected() == 0 {
+    let Some(proj_name) = proj_name else {
         return Err(ApiError::not_found());
+    };
+    if intake_view == Some(true) {
+        sqlx::query(
+            "INSERT INTO intakes (id, name, description, is_default, view_props, logo_props, project_id, workspace_id, created_by_id, updated_by_id)
+             SELECT gen_random_uuid(), $1 || ' Intake', '', true, '{}'::jsonb, '{}'::jsonb, $2, $3, $4, $4
+             WHERE NOT EXISTS (SELECT 1 FROM intakes WHERE project_id = $2 AND is_default AND deleted_at IS NULL)",
+        )
+        .bind(&proj_name)
+        .bind(id)
+        .bind(p.workspace_id())
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
     }
+    tx.commit().await?;
     project(State(st), user, Path((slug, id))).await
 }
 
@@ -581,7 +600,7 @@ pub(crate) fn parse_cursor(q: &HashMap<String, String>) -> ApiResult<(usize, usi
                 || parts[0]
                     .parse::<f64>()
                     .ok()
-                    .filter(|n| n.is_finite() && *n >= 0.0 && *n <= 1000.0)
+                    .filter(|n| n.is_finite() && *n > 0.0 && *n <= 1000.0)
                     .is_none()
                 || parts[2].parse::<i64>().is_err()
             {
@@ -787,6 +806,49 @@ async fn v1_cycle(
     .await
 }
 
+async fn resolve_v1_cycle_owner(
+    db: &sqlx::PgPool,
+    workspace_id: Uuid,
+    project_id: Uuid,
+    requester: Uuid,
+    body: &Value,
+    is_create: bool,
+) -> Result<(bool, Option<Uuid>), ApiError> {
+    let Some(val) = body.get("owned_by") else {
+        return Ok(if is_create {
+            (true, Some(requester))
+        } else {
+            (false, None)
+        });
+    };
+    if val.is_null() {
+        return Ok((true, Some(requester)));
+    }
+    let Some(owner_id) = val.as_str().and_then(|s| Uuid::parse_str(s).ok()) else {
+        return Err(ApiError::bad_body(
+            json!({"owned_by": ["The owner must be an active member of this project."]}),
+        ));
+    };
+    let is_member: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM project_members
+            WHERE project_id = $1 AND workspace_id = $2 AND member_id = $3
+              AND is_active AND deleted_at IS NULL
+        )",
+    )
+    .bind(project_id)
+    .bind(workspace_id)
+    .bind(owner_id)
+    .fetch_one(db)
+    .await?;
+    if !is_member {
+        return Err(ApiError::bad_body(
+            json!({"owned_by": ["The owner must be an active member of this project."]}),
+        ));
+    }
+    Ok((true, Some(owner_id)))
+}
+
 async fn v1_create_cycle(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -829,10 +891,8 @@ async fn v1_create_cycle(
         }
     }
 
-    let owned_by = match b.get("owned_by").and_then(Value::as_str) {
-        Some(s) => Uuid::parse_str(s).map_err(|_| ApiError::bad("Invalid owned_by"))?,
-        None => user.id,
-    };
+    let (_, owned_by) = resolve_v1_cycle_owner(&st.db, p.workspace_id(), pid, user.id, &b, true).await?;
+    let owned_by = owned_by.unwrap_or(user.id);
 
     let sql = format!(
         "INSERT INTO cycles (id, name, description, start_date, end_date, owned_by_id, created_by_id, updated_by_id,
@@ -898,11 +958,17 @@ async fn v1_update_cycle(
     }
 
     let completed = cur.1.is_some_and(|e| e < Utc::now());
-    if completed && b.get("sort_order").is_none() {
+    let only_sort = completed && b.get("sort_order").is_some();
+    if completed && !only_sort {
         return Err(ApiError::bad(
             "The Cycle has already been completed so it cannot be edited",
         ));
     }
+    let b = if only_sort {
+        json!({"sort_order": b["sort_order"]})
+    } else {
+        b
+    };
 
     if let Some(n) = b.get("name")
         && n.as_str().is_none_or(|s| s.trim().is_empty() || s.len() > 255)
@@ -941,11 +1007,8 @@ async fn v1_update_cycle(
         }
     }
 
-    let has_owned_by = b.get("owned_by").is_some();
-    let owned_by = b
-        .get("owned_by")
-        .and_then(Value::as_str)
-        .and_then(|s| Uuid::parse_str(s).ok());
+    let (has_owned_by, owned_by) =
+        resolve_v1_cycle_owner(&st.db, p.workspace_id(), pid, user.id, &b, false).await?;
 
     let sql = format!(
         "UPDATE cycles c SET
@@ -1301,7 +1364,7 @@ async fn v1_transfer_cycle_issues(
     .bind(p.workspace_id())
     .fetch_optional(&st.db)
     .await?
-    .ok_or_else(|| ApiError::bad("The cycle where the issues are transferred is already completed"))?;
+    .ok_or_else(|| ApiError::bad("Target cycle not found"))?;
 
     if new_cycle.0.is_some_and(|e| e < Utc::now()) {
         return Err(ApiError::bad(
@@ -1391,6 +1454,26 @@ const MODULE_ISSUE_JSON: &str = "(to_jsonb(mi)-'workspace_id'-'project_id'-'modu
 
 const MODULE_ISSUE_ITEM_JSON: &str = "(to_jsonb(i)-'workspace_id'-'project_id'-'created_by_id'-'updated_by_id'-'state_id'-'parent_id'-'estimate_point_id'-'deleted_at') || jsonb_build_object('workspace',i.workspace_id,'project',i.project_id,'created_by',i.created_by_id,'updated_by',i.updated_by_id,'state',i.state_id,'parent',i.parent_id,'estimate_point',i.estimate_point_id,'sub_issues_count',(SELECT count(*) FROM issues sub WHERE sub.parent_id=i.id AND sub.deleted_at IS NULL AND sub.archived_at IS NULL AND NOT sub.is_draft),'bridge_id',mi.id,'assignees',COALESCE((SELECT jsonb_agg(ia.assignee_id) FROM issue_assignees ia WHERE ia.issue_id=i.id AND ia.deleted_at IS NULL),'[]'::jsonb),'labels',COALESCE((SELECT jsonb_agg(il.label_id) FROM issue_labels il WHERE il.issue_id=i.id AND il.deleted_at IS NULL),'[]'::jsonb))";
 
+fn module_order_sql(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some("created_at") => "m.created_at ASC, m.id",
+        Some("-created_at") => "m.created_at DESC, m.id",
+        Some("updated_at") => "m.updated_at ASC, m.id",
+        Some("-updated_at") => "m.updated_at DESC, m.id",
+        Some("name") => "m.name ASC, m.id",
+        Some("-name") => "m.name DESC, m.id",
+        Some("start_date") => "m.start_date ASC NULLS LAST, m.id",
+        Some("-start_date") => "m.start_date DESC NULLS LAST, m.id",
+        Some("target_date") => "m.target_date ASC NULLS LAST, m.id",
+        Some("-target_date") => "m.target_date DESC NULLS LAST, m.id",
+        Some("status") => "m.status ASC, m.id",
+        Some("-status") => "m.status DESC, m.id",
+        Some("sort_order") => "m.sort_order ASC NULLS LAST, m.id",
+        Some("-sort_order") => "m.sort_order DESC NULLS LAST, m.id",
+        _ => "m.created_at DESC, m.id",
+    }
+}
+
 async fn v1_modules(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -1399,12 +1482,13 @@ async fn v1_modules(
 ) -> ApiResult {
     let p = require_project(&st.db, &user, &slug, pid).await?;
     p.require(&[ADMIN, MEMBER, GUEST])?;
+    let order = module_order_sql(q.get("order_by").map(String::as_str));
     let rows: Vec<Value> = sqlx::query_scalar(&format!(
         "SELECT {MODULE_DETAIL_JSON} FROM modules m {MODULE_COUNTS_FROM}
          JOIN projects p ON p.id = m.project_id AND p.workspace_id = m.workspace_id
          WHERE m.project_id = $1 AND m.workspace_id = $2 AND m.deleted_at IS NULL AND m.archived_at IS NULL
            AND p.deleted_at IS NULL AND p.archived_at IS NULL
-         ORDER BY m.created_at DESC, m.id"
+         ORDER BY {order}"
     ))
     .bind(pid)
     .bind(p.workspace_id())
@@ -1421,12 +1505,13 @@ async fn v1_modules_lite(
 ) -> ApiResult {
     let p = require_project(&st.db, &user, &slug, pid).await?;
     p.require(&[ADMIN, MEMBER, GUEST])?;
+    let order = module_order_sql(q.get("order_by").map(String::as_str));
     let rows: Vec<Value> = sqlx::query_scalar(&format!(
         "SELECT {MODULE_LITE_JSON} FROM modules m
          JOIN projects p ON p.id = m.project_id AND p.workspace_id = m.workspace_id
          WHERE m.project_id = $1 AND m.workspace_id = $2 AND m.deleted_at IS NULL AND m.archived_at IS NULL
            AND p.deleted_at IS NULL AND p.archived_at IS NULL
-         ORDER BY m.created_at DESC, m.id"
+         ORDER BY {order}"
     ))
     .bind(pid)
     .bind(p.workspace_id())
@@ -1885,29 +1970,56 @@ async fn v1_add_module_issues(
         ));
     }
 
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM modules WHERE id=$1 AND project_id=$2 AND workspace_id=$3 AND deleted_at IS NULL)",
+    let module_name: Option<String> = sqlx::query_scalar(
+        "SELECT name FROM modules WHERE id=$1 AND project_id=$2 AND workspace_id=$3 AND deleted_at IS NULL",
     )
     .bind(mid)
     .bind(pid)
     .bind(p.workspace_id())
-    .fetch_one(&st.db)
+    .fetch_optional(&st.db)
     .await?;
-    if !exists {
+    let Some(module_name) = module_name else {
         return Err(ApiError::not_found());
-    }
+    };
 
     let mut tx = st.db.begin().await?;
-    sqlx::query(
+    let added_issues: Vec<Uuid> = sqlx::query_scalar(
         "INSERT INTO module_issues (id, module_id, issue_id, project_id, workspace_id, created_by_id, updated_by_id)
          SELECT gen_random_uuid(), $1, i.id, i.project_id, i.workspace_id, $2, $2
          FROM issues i
          WHERE i.id = ANY($3) AND i.project_id = $4 AND i.workspace_id = $5 AND i.deleted_at IS NULL
            AND NOT EXISTS (SELECT 1 FROM module_issues mi WHERE mi.issue_id = i.id AND mi.module_id = $1 AND mi.deleted_at IS NULL)
-         ON CONFLICT DO NOTHING"
+         ON CONFLICT DO NOTHING
+         RETURNING issue_id",
     )
-    .bind(mid).bind(user.id).bind(&issues).bind(pid).bind(p.workspace_id()).execute(&mut *tx).await?;
+    .bind(mid)
+    .bind(user.id)
+    .bind(&issues)
+    .bind(pid)
+    .bind(p.workspace_id())
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut pending_notifs = Vec::with_capacity(added_issues.len());
+    for issue_id in &added_issues {
+        crate::activity::grouping(
+            &mut tx,
+            *issue_id,
+            pid,
+            p.workspace_id(),
+            user.id,
+            "modules",
+            mid,
+            &module_name,
+            true,
+        )
+        .await?;
+        let snaps = crate::notify::snapshots(&mut tx, *issue_id, pid, p.workspace_id()).await?;
+        pending_notifs.push((*issue_id, snaps));
+    }
     tx.commit().await?;
+    for (issue_id, snaps) in pending_notifs {
+        crate::notify::after_activity(&st, issue_id, pid, p.workspace_id(), user.id, snaps);
+    }
 
     let rows: Vec<Value> = sqlx::query_scalar(&format!(
         "SELECT {MODULE_ISSUE_JSON} FROM module_issues mi
@@ -1974,6 +2086,20 @@ async fn v1_workspace_members_lite(
     paginate(rows, &q)
 }
 
+fn project_lite_order_sql(raw: Option<&str>) -> &'static str {
+    match raw {
+        Some("created_at") => "p.created_at ASC, p.id",
+        Some("-created_at") => "p.created_at DESC, p.id",
+        Some("updated_at") => "p.updated_at ASC, p.id",
+        Some("-updated_at") => "p.updated_at DESC, p.id",
+        Some("name") => "p.name ASC, p.id",
+        Some("-name") => "p.name DESC, p.id",
+        Some("network") => "p.network ASC, p.id",
+        Some("-network") => "p.network DESC, p.id",
+        _ => "p.created_at DESC, p.id",
+    }
+}
+
 async fn v1_projects_lite(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -1989,11 +2115,12 @@ async fn v1_projects_lite(
     } else {
         "AND p.archived_at IS NULL"
     };
+    let order = project_lite_order_sql(q.get("order_by").map(String::as_str));
     let rows: Vec<Value> = sqlx::query_scalar(&format!(
         "SELECT {PROJECT_LITE_JSON} FROM projects p
          LEFT JOIN project_members pm ON pm.project_id = p.id AND pm.workspace_id = p.workspace_id AND pm.member_id = $2 AND pm.is_active AND pm.deleted_at IS NULL
          WHERE p.workspace_id = $1 AND p.deleted_at IS NULL AND (pm.id IS NOT NULL OR (p.network = 2 AND $3 > 5)) {cond}
-         ORDER BY p.created_at DESC, p.id"
+         ORDER BY {order}"
     ))
     .bind(ws.workspace_id)
     .bind(user.id)
@@ -3097,5 +3224,17 @@ mod tests {
         let axum::Json(second) = paginate(rows, &query).unwrap();
         assert_eq!(second["results"], json!([3]));
         assert_eq!(second["prev_cursor"], "2:0:1");
+    }
+
+    #[test]
+    fn order_allowlists_and_zero_cursor() {
+        assert_eq!(module_order_sql(Some("sort_order")), "m.sort_order ASC NULLS LAST, m.id");
+        assert_eq!(module_order_sql(Some("-sort_order")), "m.sort_order DESC NULLS LAST, m.id");
+        assert_eq!(module_order_sql(Some("; drop table x")), "m.created_at DESC, m.id");
+        assert_eq!(project_lite_order_sql(Some("name")), "p.name ASC, p.id");
+        assert_eq!(project_lite_order_sql(Some("sort_order")), "p.created_at DESC, p.id");
+
+        let bad_zero = HashMap::from([("cursor".to_string(), "0:0:0".to_string())]);
+        assert!(parse_cursor(&bad_zero).is_err());
     }
 }
