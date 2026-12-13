@@ -63,10 +63,10 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X PATCH -H "X-Api-Key: $PAGE_MEM_
   || { echo "✖ Plane #10562: owner failed to lock own page" >&2; exit 1; }
 [[ $(curl -fsS -H "X-Api-Key: $PAGE_MEM_TOK" "$BASE$P/$MEM_OWN_PAGE/" | jq -r '.is_locked') == "true" ]] \
   || { echo "✖ Plane #10562: owner lock did not persist" >&2; exit 1; }
-[[ $(curl -s -o /dev/null -w '%{http_code}' -X POST -H "X-Api-Key: $PAGE_MEM_TOK" "$BASE$P/$MEM_OWN_PAGE/unlock/") == 204 ]] \
+[[ $(curl -s -o /dev/null -w '%{http_code}' -X DELETE -H "X-Api-Key: $PAGE_MEM_TOK" "$BASE$P/$MEM_OWN_PAGE/lock/") == 204 ]] \
   || { echo "✖ Plane #10562: owner failed to unlock own page" >&2; exit 1; }
 call POST "$P/$MEM_OWN_PAGE/lock/"
-call POST "$P/$MEM_OWN_PAGE/unlock/"
+call DELETE "$P/$MEM_OWN_PAGE/lock/"
 echo "✔ Plane #10562: page lock/unlock restricted to owner or admin"
 
 call POST "$P/$MEM_OWN_PAGE/archive/"
