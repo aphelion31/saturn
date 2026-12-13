@@ -74,42 +74,58 @@ struct Period {
     end: NaiveDate,
 }
 
-fn period_of(q: &Q) -> Option<Period> {
-    let today = Utc::now().date_naive();
+fn period_for(
+    today: NaiveDate,
+    date_filter: &str,
+    start_date: Option<&str>,
+    end_date: Option<&str>,
+) -> Option<Period> {
     let d = |n: u64| today - chrono::Days::new(n);
-    match qv(q, "date_filter")? {
+    match date_filter {
         "yesterday" => Some(Period { start: d(1), end: d(1) }),
         "last_7_days" => Some(Period {
-            start: d(7),
+            start: d(6),
             end: today,
         }),
         "last_30_days" => Some(Period {
-            start: d(30),
+            start: d(29),
             end: today,
         }),
         "last_3_months" => Some(Period {
-            start: d(90),
+            start: d(89),
             end: today,
         }),
         "custom" => {
-            let s = NaiveDate::parse_from_str(qv(q, "start_date")?, "%Y-%m-%d").ok()?;
-            let e = NaiveDate::parse_from_str(qv(q, "end_date")?, "%Y-%m-%d").ok()?;
+            let s = NaiveDate::parse_from_str(start_date?, "%Y-%m-%d").ok()?;
+            let e = NaiveDate::parse_from_str(end_date?, "%Y-%m-%d").ok()?;
             Some(Period { start: s, end: e })
         }
         _ => None,
     }
 }
 
-/// Base WHERE on issues alias `i` for the caller: workspace, the caller's active project memberships,
-/// not deleted, not archived, not draft, state not triage, project not archived/deleted.
-fn issue_base(ws: Uuid, user: Uuid, q: &Q, project: Option<Uuid>) -> Base {
+fn period_of(q: &Q) -> Option<Period> {
+    period_for(
+        Utc::now().date_naive(),
+        qv(q, "date_filter")?,
+        qv(q, "start_date"),
+        qv(q, "end_date"),
+    )
+}
+
+/// Base WHERE on issues alias `i` for legacy analytics & exports: active project membership,
+/// restricted-guest item visibility (`visible_issue_q`), not deleted/archived/draft/triage.
+pub(crate) fn issue_base(ws: Uuid, user: Uuid, q: &Q, project: Option<Uuid>) -> Base {
     let mut b = Base::new(
         "i.workspace_id = $1 AND i.deleted_at IS NULL AND i.archived_at IS NULL AND NOT i.is_draft
          AND NOT EXISTS (SELECT 1 FROM states ts WHERE ts.id = i.state_id AND ts.group = 'triage')
-         AND EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = i.project_id AND pm.member_id = $2
-                     AND pm.is_active AND pm.deleted_at IS NULL)
-         AND EXISTS (SELECT 1 FROM projects pp WHERE pp.id = i.project_id AND pp.deleted_at IS NULL
-                     AND pp.archived_at IS NULL)",
+         AND EXISTS (
+             SELECT 1 FROM project_members pm
+             JOIN projects pp ON pp.id = pm.project_id AND pp.deleted_at IS NULL AND pp.archived_at IS NULL
+             WHERE pm.project_id = i.project_id AND pm.member_id = $2
+               AND pm.is_active AND pm.deleted_at IS NULL
+               AND (pm.role > 5 OR COALESCE(pp.guest_view_all_features, false) OR i.created_by_id = $2)
+         )",
         vec![Arg::Uuid(ws), Arg::Uuid(user)],
     );
     if let Some(p) = project {
@@ -121,10 +137,27 @@ fn issue_base(ws: Uuid, user: Uuid, q: &Q, project: Option<Uuid>) -> Base {
     b
 }
 
-fn guest_scope(b: &mut Base, restricted: bool, user: Uuid) {
-    if restricted {
-        b.and("i.created_by_id = {}", Arg::Uuid(user));
+/// Base WHERE on issues alias `i` for advance analytics: excludes restricted-guest projects completely.
+fn advance_issue_base(ws: Uuid, user: Uuid, q: &Q, project: Option<Uuid>) -> Base {
+    let mut b = Base::new(
+        "i.workspace_id = $1 AND i.deleted_at IS NULL AND i.archived_at IS NULL AND NOT i.is_draft
+         AND NOT EXISTS (SELECT 1 FROM states ts WHERE ts.id = i.state_id AND ts.group = 'triage')
+         AND EXISTS (
+             SELECT 1 FROM project_members pm
+             JOIN projects pp ON pp.id = pm.project_id AND pp.deleted_at IS NULL AND pp.archived_at IS NULL
+             WHERE pm.project_id = i.project_id AND pm.member_id = $2
+               AND pm.is_active AND pm.deleted_at IS NULL
+               AND (pm.role > 5 OR COALESCE(pp.guest_view_all_features, false))
+         )",
+        vec![Arg::Uuid(ws), Arg::Uuid(user)],
+    );
+    if let Some(p) = project {
+        b.and("i.project_id = {}", Arg::Uuid(p));
     }
+    if let Some(ids) = project_ids_of(q) {
+        b.and("i.project_id = ANY({})", Arg::Uuids(ids));
+    }
+    b
 }
 
 fn apply_period(b: &mut Base, q: &Q, col: &str) {
@@ -183,7 +216,7 @@ async fn advance_analytics(
     match tab {
         "overview" => overview(&st.db, &ws, &user, &q).await,
         "work-items" => {
-            let mut base = issue_base(ws.workspace_id, user.id, &q, None);
+            let mut base = advance_issue_base(ws.workspace_id, user.id, &q, None);
             apply_period(&mut base, &q, "i.created_at");
             Ok(Json(work_item_counts(&st.db, &base).await?))
         }
@@ -200,8 +233,7 @@ async fn project_advance_analytics(
     let p = require_project(&st.db, &user, &slug, project_id).await?;
     p.require(&[ADMIN, MEMBER])?;
     let ws = &p.ws;
-    let restricted = p.restricted_guest();
-    let mut base = issue_base(ws.workspace_id, user.id, &q, Some(project_id));
+    let mut base = advance_issue_base(ws.workspace_id, user.id, &q, Some(project_id));
     if let Some(c) = qv(&q, "cycle_id").and_then(|c| Uuid::parse_str(c).ok()) {
         base.and(
             "EXISTS (SELECT 1 FROM cycle_issues ci WHERE ci.issue_id = i.id AND ci.cycle_id = {} AND ci.deleted_at IS NULL)",
@@ -214,7 +246,6 @@ async fn project_advance_analytics(
             Arg::Uuid(m),
         );
     }
-    guest_scope(&mut base, restricted, user.id);
     apply_period(&mut base, &q, "i.created_at");
     Ok(Json(work_item_counts(&st.db, &base).await?))
 }
@@ -267,7 +298,7 @@ async fn overview(db: &sqlx::PgPool, ws: &WorkspaceCtx, user: &CurrentUser, q: &
     let total_members = role_count(Some(MEMBER)).await?;
     let total_guests = role_count(Some(GUEST)).await?;
 
-    let mut base = issue_base(ws_id, user.id, q, None);
+    let mut base = advance_issue_base(ws_id, user.id, q, None);
     apply_period(&mut base, q, "i.created_at");
     let total_work_items = count(db, "issues i", &base, "TRUE").await?;
 
@@ -313,8 +344,13 @@ async fn overview(db: &sqlx::PgPool, ws: &WorkspaceCtx, user: &CurrentUser, q: &
 fn cycles_base(ws: Uuid, user: Uuid, q: &Q) -> Base {
     let mut b = Base::new(
         "c.workspace_id = $1 AND c.deleted_at IS NULL AND c.archived_at IS NULL
-         AND EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = c.project_id AND pm.member_id = $2
-                     AND pm.is_active AND pm.deleted_at IS NULL)",
+         AND EXISTS (
+             SELECT 1 FROM project_members pm
+             JOIN projects pp ON pp.id = pm.project_id AND pp.deleted_at IS NULL AND pp.archived_at IS NULL
+             WHERE pm.project_id = c.project_id AND pm.member_id = $2
+               AND pm.is_active AND pm.deleted_at IS NULL
+               AND (pm.role > 5 OR COALESCE(pp.guest_view_all_features, false))
+         )",
         vec![Arg::Uuid(ws), Arg::Uuid(user)],
     );
     if let Some(ids) = project_ids_of(q) {
@@ -326,8 +362,13 @@ fn cycles_base(ws: Uuid, user: Uuid, q: &Q) -> Base {
 fn modules_base(ws: Uuid, user: Uuid, q: &Q) -> Base {
     let mut b = Base::new(
         "m.workspace_id = $1 AND m.deleted_at IS NULL AND m.archived_at IS NULL
-         AND EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = m.project_id AND pm.member_id = $2
-                     AND pm.is_active AND pm.deleted_at IS NULL)",
+         AND EXISTS (
+             SELECT 1 FROM project_members pm
+             JOIN projects pp ON pp.id = pm.project_id AND pp.deleted_at IS NULL AND pp.archived_at IS NULL
+             WHERE pm.project_id = m.project_id AND pm.member_id = $2
+               AND pm.is_active AND pm.deleted_at IS NULL
+               AND (pm.role > 5 OR COALESCE(pp.guest_view_all_features, false))
+         )",
         vec![Arg::Uuid(ws), Arg::Uuid(user)],
     );
     if let Some(ids) = project_ids_of(q) {
@@ -340,10 +381,13 @@ fn pages_base(ws: Uuid, user: Uuid, q: &Q) -> Base {
     let mut b = Base::new(
         "p.workspace_id = $1 AND p.deleted_at IS NULL
          AND EXISTS (SELECT 1 FROM pages pg WHERE pg.id = p.page_id AND pg.deleted_at IS NULL)
-         AND EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = p.project_id AND pm.member_id = $2
-                     AND pm.is_active AND pm.deleted_at IS NULL)
-         AND EXISTS (SELECT 1 FROM projects pp WHERE pp.id = p.project_id AND pp.deleted_at IS NULL
-                     AND pp.archived_at IS NULL)",
+         AND EXISTS (
+             SELECT 1 FROM project_members pm
+             JOIN projects pp ON pp.id = pm.project_id AND pp.deleted_at IS NULL AND pp.archived_at IS NULL
+             WHERE pm.project_id = p.project_id AND pm.member_id = $2
+               AND pm.is_active AND pm.deleted_at IS NULL
+               AND (pm.role > 5 OR COALESCE(pp.guest_view_all_features, false))
+         )",
         vec![Arg::Uuid(ws), Arg::Uuid(user)],
     );
     if let Some(ids) = project_ids_of(q) {
@@ -355,8 +399,13 @@ fn pages_base(ws: Uuid, user: Uuid, q: &Q) -> Base {
 fn views_base(ws: Uuid, user: Uuid, q: &Q) -> Base {
     let mut b = Base::new(
         "v.workspace_id = $1 AND v.deleted_at IS NULL
-         AND EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = v.project_id AND pm.member_id = $2
-                     AND pm.is_active AND pm.deleted_at IS NULL)",
+         AND EXISTS (
+             SELECT 1 FROM project_members pm
+             JOIN projects pp ON pp.id = pm.project_id AND pp.deleted_at IS NULL AND pp.archived_at IS NULL
+             WHERE pm.project_id = v.project_id AND pm.member_id = $2
+               AND pm.is_active AND pm.deleted_at IS NULL
+               AND (pm.role > 5 OR COALESCE(pp.guest_view_all_features, false))
+         )",
         vec![Arg::Uuid(ws), Arg::Uuid(user)],
     );
     if let Some(ids) = project_ids_of(q) {
@@ -379,7 +428,7 @@ async fn advance_stats(
     ws.require(&[ADMIN, MEMBER])?;
     match qv(&q, "type").unwrap_or("work-items") {
         "work-items" => {
-            let mut base = issue_base(ws.workspace_id, user.id, &q, None);
+            let mut base = advance_issue_base(ws.workspace_id, user.id, &q, None);
             apply_period(&mut base, &q, "i.created_at");
             let sql = format!(
                 "SELECT jsonb_build_object(
@@ -415,10 +464,9 @@ async fn project_advance_stats(
     let p = require_project(&st.db, &user, &slug, project_id).await?;
     p.require(&[ADMIN, MEMBER])?;
     let ws = &p.ws;
-    let restricted = p.restricted_guest();
     match qv(&q, "type").unwrap_or("work-items") {
         "work-items" => {
-            let mut base = issue_base(ws.workspace_id, user.id, &q, Some(project_id));
+            let mut base = advance_issue_base(ws.workspace_id, user.id, &q, Some(project_id));
             if let Some(c) = qv(&q, "cycle_id").and_then(|c| Uuid::parse_str(c).ok()) {
                 base.and(
                     "EXISTS (SELECT 1 FROM cycle_issues ci WHERE ci.issue_id = i.id AND ci.cycle_id = {} AND ci.deleted_at IS NULL)",
@@ -431,7 +479,6 @@ async fn project_advance_stats(
                     Arg::Uuid(m),
                 );
             }
-            guest_scope(&mut base, restricted, user.id);
             apply_period(&mut base, &q, "i.created_at");
 
             let sql = format!(
@@ -480,7 +527,7 @@ async fn advance_charts(
     match chart_type {
         "projects" => project_chart(&st.db, &ws, &user, &q).await,
         "work-items" => {
-            let mut base = issue_base(ws.workspace_id, user.id, &q, None);
+            let mut base = advance_issue_base(ws.workspace_id, user.id, &q, None);
             apply_period(&mut base, &q, "i.created_at");
             let ws_created: chrono::DateTime<Utc> =
                 sqlx::query_scalar("SELECT created_at FROM workspaces WHERE id = $1")
@@ -490,7 +537,7 @@ async fn advance_charts(
             monthly_completion_chart(&st.db, &base, ws_created.date_naive(), &q).await
         }
         "custom-work-items" => {
-            let mut base = issue_base(ws.workspace_id, user.id, &q, None);
+            let mut base = advance_issue_base(ws.workspace_id, user.id, &q, None);
             apply_period(&mut base, &q, "i.created_at");
             let x_axis = qv(&q, "x_axis").unwrap_or("PRIORITY");
             let group_by = qv(&q, "group_by");
@@ -509,8 +556,7 @@ async fn project_advance_charts(
     let p = require_project(&st.db, &user, &slug, project_id).await?;
     p.require(&[ADMIN, MEMBER, GUEST])?;
     let ws = &p.ws;
-    let restricted = p.restricted_guest();
-    let mut base = issue_base(ws.workspace_id, user.id, &q, Some(project_id));
+    let mut base = advance_issue_base(ws.workspace_id, user.id, &q, Some(project_id));
     let cycle_id = qv(&q, "cycle_id").and_then(|c| Uuid::parse_str(c).ok());
     let module_id = qv(&q, "module_id").and_then(|m| Uuid::parse_str(m).ok());
     if let Some(c) = cycle_id {
@@ -525,7 +571,6 @@ async fn project_advance_charts(
             Arg::Uuid(m),
         );
     }
-    guest_scope(&mut base, restricted, user.id);
     apply_period(&mut base, &q, "i.created_at");
 
     let chart_type = qv(&q, "type").unwrap_or("work-items");
@@ -576,7 +621,7 @@ async fn project_advance_charts(
 
 async fn project_chart(db: &sqlx::PgPool, ws: &WorkspaceCtx, user: &CurrentUser, q: &Q) -> ApiResult {
     let ws_id = ws.workspace_id;
-    let mut base = issue_base(ws_id, user.id, q, None);
+    let mut base = advance_issue_base(ws_id, user.id, q, None);
     apply_period(&mut base, q, "i.created_at");
     let total_work_items = count(db, "issues i", &base, "TRUE").await?;
 
@@ -1021,11 +1066,11 @@ async fn project_stats(
         match *f {
             "total_issues" => {
                 build_args.push("'total_issues'");
-                build_args.push("(SELECT count(*)::bigint FROM issues i WHERE i.project_id = p.id AND i.deleted_at IS NULL AND i.archived_at IS NULL AND NOT i.is_draft AND NOT EXISTS (SELECT 1 FROM states ts WHERE ts.id = i.state_id AND ts.group = 'triage') AND p.archived_at IS NULL)");
+                build_args.push("(SELECT count(*)::bigint FROM issues i WHERE i.project_id = p.id AND i.deleted_at IS NULL AND i.archived_at IS NULL AND NOT i.is_draft AND NOT EXISTS (SELECT 1 FROM states ts WHERE ts.id = i.state_id AND ts.group = 'triage') AND p.archived_at IS NULL AND (i.created_by_id = $2 OR NOT EXISTS (SELECT 1 FROM project_members rpm WHERE rpm.project_id = p.id AND rpm.member_id = $2 AND rpm.is_active AND rpm.deleted_at IS NULL AND rpm.role = 5 AND NOT COALESCE(p.guest_view_all_features, false))))");
             }
             "completed_issues" => {
                 build_args.push("'completed_issues'");
-                build_args.push("(SELECT count(*)::bigint FROM issues i JOIN states s ON s.id = i.state_id WHERE i.project_id = p.id AND i.deleted_at IS NULL AND i.archived_at IS NULL AND NOT i.is_draft AND s.group IN ('completed', 'cancelled') AND p.archived_at IS NULL)");
+                build_args.push("(SELECT count(*)::bigint FROM issues i JOIN states s ON s.id = i.state_id WHERE i.project_id = p.id AND i.deleted_at IS NULL AND i.archived_at IS NULL AND NOT i.is_draft AND s.group IN ('completed', 'cancelled') AND p.archived_at IS NULL AND (i.created_by_id = $2 OR NOT EXISTS (SELECT 1 FROM project_members rpm WHERE rpm.project_id = p.id AND rpm.member_id = $2 AND rpm.is_active AND rpm.deleted_at IS NULL AND rpm.role = 5 AND NOT COALESCE(p.guest_view_all_features, false))))");
             }
             "total_cycles" => {
                 build_args.push("'total_cycles'");
@@ -1187,7 +1232,7 @@ fn get_plot_field(name: &str, alias: &str) -> Option<PlotField> {
     }
 }
 
-async fn run_graph_plot(
+pub(crate) async fn run_graph_plot(
     db: &sqlx::PgPool,
     base: &Base,
     x_axis: &str,
@@ -1353,25 +1398,12 @@ async fn run_graph_plot(
     Ok(Value::Object(out))
 }
 
-async fn analytics(
-    State(st): State<AppState>,
-    user: CurrentUser,
-    Path(slug): Path<String>,
-    Query(q): Query<Q>,
-) -> ApiResult {
-    let ws = require_workspace(&st.db, &user, &slug).await?;
-    ws.require(&[ADMIN, MEMBER])?;
-
-    let x_axis = qv(&q, "x_axis").unwrap_or_default();
-    let y_axis = qv(&q, "y_axis").unwrap_or_default();
-    let segment = qv(&q, "segment");
-
-    let mut base = issue_base(ws.workspace_id, user.id, &q, None);
-    crate::workitems::apply_filters(&mut base, &q);
-
-    let distribution = run_graph_plot(&st.db, &base, x_axis, y_axis, segment).await?;
-    let total = count(&st.db, "issues i", &base, "TRUE").await?;
-
+pub(crate) async fn analytics_details(
+    db: &sqlx::PgPool,
+    base: &Base,
+    x_axis: &str,
+    segment: Option<&str>,
+) -> Result<Value, ApiError> {
     let state_details = if x_axis == "state_id" || segment == Some("state_id") {
         let sql = format!(
             "SELECT jsonb_build_object('state_id', s.id, 'state__name', s.name, 'state__color', s.color)
@@ -1382,7 +1414,7 @@ async fn analytics(
              ORDER BY s.id",
             base.sql
         );
-        Value::Array(fetch_json_rows(&st.db, &sql, &base).await?)
+        Value::Array(fetch_json_rows(db, &sql, base).await?)
     } else {
         json!({})
     };
@@ -1398,7 +1430,7 @@ async fn analytics(
              ORDER BY l.id",
             base.sql
         );
-        Value::Array(fetch_json_rows(&st.db, &sql, &base).await?)
+        Value::Array(fetch_json_rows(db, &sql, base).await?)
     } else {
         json!({})
     };
@@ -1423,7 +1455,7 @@ async fn analytics(
              ORDER BY u.id",
             base.sql
         );
-        Value::Array(fetch_json_rows(&st.db, &sql, &base).await?)
+        Value::Array(fetch_json_rows(db, &sql, base).await?)
     } else {
         json!({})
     };
@@ -1439,7 +1471,7 @@ async fn analytics(
              ORDER BY c.id",
             base.sql
         );
-        Value::Array(fetch_json_rows(&st.db, &sql, &base).await?)
+        Value::Array(fetch_json_rows(db, &sql, base).await?)
     } else {
         json!({})
     };
@@ -1455,21 +1487,44 @@ async fn analytics(
              ORDER BY m.id",
             base.sql
         );
-        Value::Array(fetch_json_rows(&st.db, &sql, &base).await?)
+        Value::Array(fetch_json_rows(db, &sql, base).await?)
     } else {
         json!({})
     };
 
+    Ok(json!({
+        "state_details": state_details,
+        "assignee_details": assignee_details,
+        "label_details": label_details,
+        "cycle_details": cycle_details,
+        "module_details": module_details
+    }))
+}
+
+async fn analytics(
+    State(st): State<AppState>,
+    user: CurrentUser,
+    Path(slug): Path<String>,
+    Query(q): Query<Q>,
+) -> ApiResult {
+    let ws = require_workspace(&st.db, &user, &slug).await?;
+    ws.require(&[ADMIN, MEMBER])?;
+
+    let x_axis = qv(&q, "x_axis").unwrap_or_default();
+    let y_axis = qv(&q, "y_axis").unwrap_or_default();
+    let segment = qv(&q, "segment");
+
+    let mut base = issue_base(ws.workspace_id, user.id, &q, None);
+    crate::workitems::apply_filters(&mut base, &q);
+
+    let distribution = run_graph_plot(&st.db, &base, x_axis, y_axis, segment).await?;
+    let total = count(&st.db, "issues i", &base, "TRUE").await?;
+    let extras = analytics_details(&st.db, &base, x_axis, segment).await?;
+
     Ok(Json(json!({
         "total": total,
         "distribution": distribution,
-        "extras": {
-            "state_details": state_details,
-            "assignee_details": assignee_details,
-            "label_details": label_details,
-            "cycle_details": cycle_details,
-            "module_details": module_details
-        }
+        "extras": extras
     })))
 }
 
@@ -1801,4 +1856,25 @@ async fn saved_view_run(
         "total": total,
         "distribution": distribution
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_n_days_windows_are_exact() {
+        let today = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        let p1 = period_for(today, "yesterday", None, None).unwrap();
+        assert_eq!((p1.end - p1.start).num_days() + 1, 1);
+
+        let p7 = period_for(today, "last_7_days", None, None).unwrap();
+        assert_eq!((p7.end - p7.start).num_days() + 1, 7);
+
+        let p30 = period_for(today, "last_30_days", None, None).unwrap();
+        assert_eq!((p30.end - p30.start).num_days() + 1, 30);
+
+        let p90 = period_for(today, "last_3_months", None, None).unwrap();
+        assert_eq!((p90.end - p90.start).num_days() + 1, 90);
+    }
 }

@@ -866,6 +866,10 @@ async fn comment_update(
     let activities = crate::notify::snapshots(&mut tx, issue_id, project_id, p.workspace_id()).await?;
     tx.commit().await?;
     crate::notify::after_activity(&st, issue_id, project_id, p.workspace_id(), user.id, activities);
+    let mut saved_body = b.clone();
+    if let (Some(obj), Some(clean_html)) = (saved_body.as_object_mut(), html.as_deref()) {
+        obj.insert("comment_html".into(), json!(clean_html));
+    }
     crate::webhook_out::emit_with_changes(
         &st,
         p.workspace_id(),
@@ -873,7 +877,7 @@ async fn comment_update(
         "updated",
         json!({"id": pk}),
         user.id,
-        crate::webhook_out::changes(&webhook_before, &b),
+        crate::webhook_out::changes(&webhook_before, &saved_body),
     );
     comment_retrieve(State(st), user, Path((slug, project_id, issue_id, pk))).await
 }
@@ -1800,20 +1804,32 @@ async fn destroy(
     let p = require_project(&st.db, &user, &slug, project_id).await?;
     p.require(&[ADMIN, MEMBER, GUEST])?;
     let mut tx = st.db.begin().await?;
-    let r = sqlx::query(
-        "UPDATE issues SET deleted_at = now(), updated_at = now(), updated_by_id = $4
-         WHERE id = $1 AND project_id = $2 AND workspace_id = $3 AND deleted_at IS NULL AND ($5 OR created_by_id = $4)",
+    let is_admin = p.is_admin() || p.ws.is_admin();
+    let target: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM issues
+         WHERE id = $1 AND project_id = $2 AND workspace_id = $3 AND deleted_at IS NULL AND ($5 OR created_by_id = $4)
+         FOR UPDATE",
     )
     .bind(pk)
     .bind(project_id)
     .bind(p.workspace_id())
     .bind(user.id)
-    .bind(p.is_admin() || p.ws.is_admin())
-    .execute(&mut *tx)
+    .bind(is_admin)
+    .fetch_optional(&mut *tx)
     .await?;
-    if r.rows_affected() == 0 {
+    if target.is_none() {
         return Err(ApiError::not_found());
     }
+    if !is_admin {
+        crate::issues::detach_sub_issues_not_created_by(&mut tx, pk, user.id).await?;
+    }
+    sqlx::query("UPDATE issues SET deleted_at = now(), updated_at = now(), updated_by_id = $4 WHERE id = $1 AND project_id = $2 AND workspace_id = $3 AND deleted_at IS NULL")
+        .bind(pk)
+        .bind(project_id)
+        .bind(p.workspace_id())
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
     let mut event = crate::activity::ActivityEvent::new(
         pk,
         project_id,
@@ -1825,6 +1841,7 @@ async fn destroy(
     event.field = Some("issue");
     crate::activity::record(&mut *tx, event).await?;
     tx.commit().await?;
+    crate::jobs::spawn_soft_delete_cascade(st.clone(), "issues", pk);
     crate::webhook_out::emit(
         &st,
         p.workspace_id(),

@@ -194,8 +194,8 @@ async fn update(
 ) -> ApiResult {
     let ctx = require_project(&st.db, &user, &slug, project).await?;
     ctx.require(&[ADMIN, MEMBER])?;
-    let row: Option<(bool, Uuid, i16, Option<String>)> = sqlx::query_as(&format!(
-        "SELECT p.is_locked,p.owned_by_id,p.access,p.description_html FROM pages p WHERE {SCOPE} AND p.id=$5"
+    let row: Option<(bool, Uuid, i16, Option<String>, Option<Uuid>)> = sqlx::query_as(&format!(
+        "SELECT p.is_locked,p.owned_by_id,p.access,p.description_html,p.parent_id FROM pages p WHERE {SCOPE} AND p.id=$5"
     ))
     .bind(ctx.workspace_id())
     .bind(project)
@@ -204,7 +204,7 @@ async fn update(
     .bind(id)
     .fetch_optional(&st.db)
     .await?;
-    let (locked, owner, old_access, old_html) = row.ok_or_else(ApiError::not_found)?;
+    let (locked, owner, old_access, old_html, old_parent_id) = row.ok_or_else(ApiError::not_found)?;
     if locked {
         return Err(ApiError::bad("Page is locked"));
     }
@@ -214,6 +214,18 @@ async fn update(
     }
     if access != old_access as i64 && owner != user.id {
         return Err(ApiError::forbidden());
+    }
+    if let Some(parent_val) = b.get("parent") {
+        let requested_parent = match parent_val {
+            Value::Null => None,
+            Value::String(s) if s.is_empty() => None,
+            _ => Some(uuid_of(&b, "parent").ok_or_else(|| ApiError::bad("Invalid parent page"))?),
+        };
+        if requested_parent != old_parent_id && owner != user.id && !ctx.is_admin() && !ctx.ws.is_admin() {
+            return Err(ApiError::bad(
+                "Only the owner or admin can change the parent of the page",
+            ));
+        }
     }
     let (parent_set, parent_id) = validate_page_parent(&st.db, ctx.workspace_id(), project, Some(id), &b).await?;
     let html = optional_html(&b)?.map(sanitize_html).transpose()?;

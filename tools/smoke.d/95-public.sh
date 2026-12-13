@@ -166,16 +166,36 @@ code=$(curl -s -b "$other_jar" -o /dev/null -w '%{http_code}' "$BASE/api/public/
 [[ "$code" == 404 ]] || { echo "✖ Plane #10512: other user retrieve intake -> $code (expected 404)" >&2; exit 1; }
 
 if [[ -n "${PUB_ISSUE:-}" && -n "${PUB_COMMENT_ID:-}" ]]; then
-  call POST "/api/public/anchor/$ANCHOR/comments/$PUB_COMMENT_ID/reactions/" '{"reaction":"1f44d"}'
+  # Plane #10542: public-board comment HTML is sanitized on create & update
+  pub_xss=$(curl -fsS -b "$jar" -X POST -H 'content-type: application/json' \
+    -d '{"comment_html":"<p>safe</p><script>alert(1)</script><img src=\"x\" onerror=\"alert(2)\">"}' \
+    "$BASE/api/public/anchor/$ANCHOR/issues/$PUB_ISSUE/comments/")
+  pub_xss_id=$(jq -r '.id' <<<"$pub_xss")
+  pub_xss_html=$(jq -r '.comment_html' <<<"$pub_xss")
+  [[ "$pub_xss_html" != *"<script"* && "$pub_xss_html" != *"onerror"* && "$pub_xss_html" == *"safe"* ]] \
+    || { echo "✖ Plane #10542: public comment XSS leaked: $pub_xss_html" >&2; exit 1; }
+  pub_xss_upd=$(curl -fsS -b "$jar" -X PATCH -H 'content-type: application/json' \
+    -d '{"comment_html":"<p>updated</p><a href=\"javascript:alert(3)\">x</a>"}' \
+    "$BASE/api/public/anchor/$ANCHOR/issues/$PUB_ISSUE/comments/$pub_xss_id/" | jq -r '.comment_html')
+  [[ "$pub_xss_upd" != *"javascript:"* && "$pub_xss_upd" == *"updated"* ]] \
+    || { echo "✖ Plane #10542: public comment patch XSS leaked: $pub_xss_upd" >&2; exit 1; }
+
+  # Plane #10574: public reactions require decimal emoji code points
+  code=$(curl -s -b "$jar" -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"reaction":"constructor"}' "$BASE/api/public/anchor/$ANCHOR/comments/$PUB_COMMENT_ID/reactions/")
+  [[ "$code" == 400 ]] || { echo "✖ Plane #10574: public comment bad reaction -> $code (expected 400)" >&2; exit 1; }
+  code=$(curl -s -b "$jar" -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"reaction":"__proto__"}' "$BASE/api/public/anchor/$ANCHOR/issues/$PUB_ISSUE/reactions/")
+  [[ "$code" == 400 ]] || { echo "✖ Plane #10574: public issue bad reaction -> $code (expected 400)" >&2; exit 1; }
+
+  call POST "/api/public/anchor/$ANCHOR/comments/$PUB_COMMENT_ID/reactions/" '{"reaction":"128077"}'
   psql "$DB" -X -q -c "UPDATE issues SET is_draft = true WHERE id = '$PUB_ISSUE'"
   [[ $(curl -fsS "$BASE/api/public/anchor/$ANCHOR/issues/$PUB_ISSUE/comments/") == "[]" ]] \
     || { echo "✖ Plane #10512: draft issue comments leaked on board" >&2; exit 1; }
   [[ $(curl -fsS "$BASE/api/public/anchor/$ANCHOR/comments/$PUB_COMMENT_ID/reactions/") == "[]" ]] \
     || { echo "✖ Plane #10512: draft issue comment reactions leaked on board" >&2; exit 1; }
-  code=$(curl -s -b "$jar" -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"reaction":"1f600"}' "$BASE/api/public/anchor/$ANCHOR/comments/$PUB_COMMENT_ID/reactions/")
+  code=$(curl -s -b "$jar" -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"reaction":"128512"}' "$BASE/api/public/anchor/$ANCHOR/comments/$PUB_COMMENT_ID/reactions/")
   [[ "$code" == 404 ]] || { echo "✖ Plane #10512: react to draft comment -> $code (expected 404)" >&2; exit 1; }
   psql "$DB" -X -q -c "UPDATE issues SET is_draft = false WHERE id = '$PUB_ISSUE'"
-  call DELETE "/api/public/anchor/$ANCHOR/comments/$PUB_COMMENT_ID/reactions/1f44d/"
+  call DELETE "/api/public/anchor/$ANCHOR/comments/$PUB_COMMENT_ID/reactions/128077/"
 fi
 rm -f "$other_jar"
 echo "✔ Plane #10512: public intake ownership & board-visible comment/reaction scope verified"

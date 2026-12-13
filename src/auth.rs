@@ -134,42 +134,51 @@ fn num_proxies() -> usize {
     1
 }
 
-/// Rate-limit key. The TCP peer address (set by `web::peer_header`, never client supplied), unless
-/// `TRUST_PROXY=1` says reverse proxies append to `X-Forwarded-For` (then the entry `num_proxies`
-/// hops from the right, defaulting to `1` so client-supplied leading entries share a bucket).
-fn client_ip_with(headers: &HeaderMap, trust_proxy: bool, num_proxies: usize) -> String {
+/// Resolve client IP as `Option<String>`, trusting `X-Forwarded-For` from the right when
+/// `trust_proxy && num_proxies > 0` and validating every candidate as `std::net::IpAddr`.
+pub(crate) fn client_ip_opt_with(headers: &HeaderMap, trust_proxy: bool, num_proxies: usize) -> Option<String> {
     let peer = headers
         .get(crate::web::PEER_HEADER)
         .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| s.parse::<std::net::IpAddr>().is_ok())
         .map(str::to_string);
     if !trust_proxy || num_proxies == 0 {
-        return peer.unwrap_or_else(|| "unknown".into());
+        return peer;
     }
-    let forwarded = headers
-        .get("x-forwarded-for")
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        let addrs: Vec<&str> = xff.split(',').map(str::trim).collect();
+        let candidate = addrs[addrs.len().saturating_sub(num_proxies)];
+        return if candidate.parse::<std::net::IpAddr>().is_ok() {
+            Some(candidate.to_string())
+        } else {
+            peer
+        };
+    }
+    headers
+        .get("x-real-ip")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| {
-            let addrs: Vec<&str> = v.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
-            if addrs.is_empty() {
-                None
-            } else {
-                Some(addrs[addrs.len().saturating_sub(num_proxies)].to_string())
-            }
-        })
-        .or_else(|| {
-            headers
-                .get("x-real-ip")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        });
-    forwarded.or(peer).unwrap_or_else(|| "unknown".into())
+        .map(str::trim)
+        .filter(|s| s.parse::<std::net::IpAddr>().is_ok())
+        .map(str::to_string)
+        .or(peer)
+}
+
+pub(crate) fn client_ip_opt(headers: &HeaderMap) -> Option<String> {
+    let trust = matches!(std::env::var("TRUST_PROXY").as_deref(), Ok("1" | "true"));
+    client_ip_opt_with(headers, trust, num_proxies())
+}
+
+/// Rate-limit key. The TCP peer address (set by `web::peer_header`, never client supplied), unless
+/// `TRUST_PROXY=1` says reverse proxies append to `X-Forwarded-For` (then the entry `num_proxies`
+/// hops from the right, defaulting to `1` so client-supplied leading entries share a bucket).
+#[cfg(test)]
+fn client_ip_with(headers: &HeaderMap, trust_proxy: bool, num_proxies: usize) -> String {
+    client_ip_opt_with(headers, trust_proxy, num_proxies).unwrap_or_else(|| "unknown".into())
 }
 
 fn client_ip(headers: &HeaderMap) -> String {
-    let trust = matches!(std::env::var("TRUST_PROXY").as_deref(), Ok("1" | "true"));
-    client_ip_with(headers, trust, num_proxies())
+    client_ip_opt(headers).unwrap_or_else(|| "unknown".into())
 }
 
 fn check_rate_limit(headers: &HeaderMap, scope: &str) -> bool {
@@ -418,13 +427,42 @@ pub(crate) fn device_info(headers: &HeaderMap, st: &AppState, app: App) -> Value
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    let ip = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .unwrap_or("")
-        .trim();
+    let ip = client_ip_opt(headers).unwrap_or_default();
     json!({"user_agent": ua, "ip_address": ip, "domain": base(st, app)})
+}
+
+/// End every session and API token of an account whose mailbox was just proven for the first time.
+/// Call AFTER the new/scrambled password is committed so the old password cannot open a new session.
+pub(crate) async fn end_unverified_access(st: &AppState, user_id: Uuid) -> Result<(), ApiError> {
+    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+        .bind(user_id.to_string())
+        .execute(&st.db)
+        .await?;
+    sqlx::query("UPDATE api_tokens SET is_active = false, updated_at = now() WHERE user_id = $1 AND is_active")
+        .bind(user_id)
+        .execute(&st.db)
+        .await?;
+    Ok(())
+}
+
+/// Run unverified-account claim for existing-user magic/OAuth logins.
+/// Returns `true` if `is_password_autoset` should be flipped to `true` on the final user update.
+pub(crate) async fn claim_unverified_on_autoset_login(
+    st: &AppState,
+    user_id: Uuid,
+    was_verified: bool,
+) -> Result<bool, ApiError> {
+    if was_verified || is_instance_admin(st, user_id).await? {
+        return Ok(false);
+    }
+    let random_hash = session::hash_password_async(Uuid::new_v4().simple().to_string()).await?;
+    sqlx::query("UPDATE users SET password = $2, updated_at = now() WHERE id = $1")
+        .bind(user_id)
+        .bind(random_hash)
+        .execute(&st.db)
+        .await?;
+    end_unverified_access(st, user_id).await?;
+    Ok(true)
 }
 
 /// Where to go after sign in, as `get_redirection_path`.
@@ -666,8 +704,8 @@ async fn magic_auth(
     if config_value(&st, "ENABLE_MAGIC_LINK_LOGIN", "0").await != "1" {
         return Ok(fail("MAGIC_LINK_LOGIN_DISABLED"));
     }
-    let row: Option<(Uuid, bool, bool, bool)> =
-        sqlx::query_as("SELECT id, is_active, is_bot, last_logout_time IS NOT NULL FROM users WHERE email=$1")
+    let row: Option<(Uuid, bool, bool, bool, bool)> =
+        sqlx::query_as("SELECT id, is_active, is_bot, last_logout_time IS NOT NULL, is_email_verified FROM users WHERE email=$1")
             .bind(&email)
             .fetch_optional(&st.db)
             .await?;
@@ -677,7 +715,7 @@ async fn magic_auth(
     if !signup && row.is_none() {
         return Ok(fail("USER_DOES_NOT_EXIST"));
     }
-    if let Some((_, active, bot, logged_out)) = row
+    if let Some((_, active, bot, logged_out, _)) = row
         && (bot || (!active && logged_out))
     {
         return Ok(fail("USER_ACCOUNT_DEACTIVATED"));
@@ -731,20 +769,24 @@ async fn magic_auth(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    let id = if let Some((id, _, _, _)) = row {
-        id
+    let (id, flip_autoset) = if let Some((id, _, _, _, was_verified)) = row {
+        let flip = claim_unverified_on_autoset_login(&st, id, was_verified).await?;
+        (id, flip)
     } else {
         let id = create_user(&st.db, &email, &Uuid::new_v4().to_string(), "", "").await?;
         sqlx::query("UPDATE users SET is_password_autoset=true WHERE id=$1")
             .bind(id)
             .execute(&st.db)
             .await?;
-        id
+        (id, false)
     };
-    sqlx::query("UPDATE users SET is_active=true, is_email_verified=true, last_login_medium='email' WHERE id=$1")
-        .bind(id)
-        .execute(&st.db)
-        .await?;
+    sqlx::query(
+        "UPDATE users SET is_active=true, is_email_verified=true, is_password_autoset = is_password_autoset OR $2, last_login_medium='email', updated_at=now() WHERE id=$1",
+    )
+    .bind(id)
+    .bind(flip_autoset)
+    .execute(&st.db)
+    .await?;
     join_accepted_invites(&st, id, &email).await?;
     let session_key = session::create(&st, id, false, device_info(&headers, &st, app)).await?;
     let path = if !next.is_empty() {
@@ -907,12 +949,13 @@ async fn reset(
         return Ok(fail(invalid_token_msg));
     };
     let mut tx = st.db.begin().await?;
-    let row: Option<(String,)> =
-        sqlx::query_as("SELECT password FROM users WHERE id=$1 AND is_active AND NOT is_bot FOR UPDATE")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some((hash,)) = row else {
+    let row: Option<(String, bool)> = sqlx::query_as(
+        "SELECT password, is_email_verified FROM users WHERE id=$1 AND is_active AND NOT is_bot FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((hash, was_verified)) = row else {
         return Ok(fail(invalid_token_msg));
     };
     if !reset_valid(&st.cfg.secret_key, id, &hash, &token, chrono::Utc::now().timestamp()) {
@@ -923,7 +966,7 @@ async fn reset(
         return Ok(fail("PASSWORD_TOO_WEAK"));
     }
     let password_hash = session::hash_password_async(password).await?;
-    sqlx::query("UPDATE users SET password=$2, is_password_autoset=false, is_email_verified=true WHERE id=$1")
+    sqlx::query("UPDATE users SET password=$2, is_password_autoset=false, updated_at=now() WHERE id=$1")
         .bind(id)
         .bind(password_hash)
         .execute(&mut *tx)
@@ -933,6 +976,15 @@ async fn reset(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    if !was_verified {
+        if !is_instance_admin(&st, id).await? {
+            end_unverified_access(&st, id).await?;
+        }
+        sqlx::query("UPDATE users SET is_email_verified=true, updated_at=now() WHERE id=$1")
+            .bind(id)
+            .execute(&st.db)
+            .await?;
+    }
     Ok((
         StatusCode::FOUND,
         [(
@@ -1713,6 +1765,27 @@ mod tests {
             "198.51.100.1, 203.0.113.9, 10.0.0.5".parse().unwrap(),
         );
         assert_eq!(client_ip_with(&h3, true, 2), "203.0.113.9");
+
+        // Garbage XFF falls back to peer (and does not shift past empty segments or fall through to x-real-ip).
+        let mut h_garbage = HeaderMap::new();
+        h_garbage.insert(crate::web::PEER_HEADER, "10.0.0.1".parse().unwrap());
+        h_garbage.insert("x-forwarded-for", "x".parse().unwrap());
+        h_garbage.insert("x-real-ip", "203.0.113.55".parse().unwrap());
+        assert_eq!(client_ip_with(&h_garbage, true, 1), "10.0.0.1");
+
+        let mut h_empty_seg = HeaderMap::new();
+        h_empty_seg.insert(crate::web::PEER_HEADER, "10.0.0.1".parse().unwrap());
+        h_empty_seg.insert("x-forwarded-for", "203.0.113.7, , 192.0.2.9".parse().unwrap());
+        assert_eq!(client_ip_with(&h_empty_seg, true, 2), "10.0.0.1");
+
+        let mut h_v6 = HeaderMap::new();
+        h_v6.insert(crate::web::PEER_HEADER, "::1".parse().unwrap());
+        h_v6.insert("x-forwarded-for", "203.0.113.1, 2001:db8::42".parse().unwrap());
+        assert_eq!(client_ip_with(&h_v6, true, 1), "2001:db8::42");
+
+        let mut h_none = HeaderMap::new();
+        h_none.insert(crate::web::PEER_HEADER, "10.0.0.1".parse().unwrap());
+        assert_eq!(client_ip_with(&h_none, true, 1), "10.0.0.1");
     }
 
     #[test]

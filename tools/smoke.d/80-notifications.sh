@@ -50,3 +50,9 @@ call GET "/api/workspaces/$SLUG/recent-visits/?entity_name=project"
 
 # Timezones
 call GET "/api/timezones/"
+jq -e '
+  (.timezones | any(.value == "America/Guatemala"))
+  and (.timezones | any(.value == "America/Panama"))
+  and (.timezones | any(.value == "Pacific/Marquesas" and .utc_offset == "UTC-09:30"))
+' <<<"$body" >/dev/null || { echo "✖ Plane #10230/#10600: missing/invalid timezone entries" >&2; exit 1; }
+echo "✔ Plane #10230/#10600: expanded timezone catalog & UTC-09:30 offset verified"

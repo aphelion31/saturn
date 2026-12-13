@@ -139,3 +139,37 @@ v1 DELETE "$V1/$V1_HOME/"
 v1 DELETE "$V1/$V1_VIS/"
 psql "${DATABASE_URL:-postgres://localhost/saturn}" -X -q -c "DELETE FROM api_tokens WHERE user_id='$V1_MEM_UID'; DELETE FROM project_members WHERE member_id IN ('$V1_MEM_UID','$V1_GST_UID'); DELETE FROM workspace_members WHERE member_id IN ('$V1_MEM_UID','$V1_GST_UID');"
 echo "✔ Plane #10507/#10508 v1 relations visibility & guest project_lead verified"
+
+# Plane #10542/#10554: v1 comment XSS sanitize & non-admin delete detaches foreign sub-issue
+v1 POST "$V1/" '{"name":"V1XSSAndSubParent"}'
+V1_PAR=$(field '.id')
+v1 POST "$V1/$V1_PAR/comments/" '{"comment_html":"<p>v1safe</p><script>alert(1)</script>"}'
+V1_CMT=$(field '.id')
+[[ "$(field '.comment_html')" == "<p>v1safe</p>" ]] || { echo "✖ Plane #10542: v1 comment_html not sanitized -> $body" >&2; exit 1; }
+v1 DELETE "$V1/$V1_PAR/comments/$V1_CMT/"
+
+V1_SUB_TOK="v1-sub-tok-$RANDOM-$RANDOM"
+V1_SUB_UID=$(psql "${DATABASE_URL:-postgres://localhost/saturn}" -At -v ON_ERROR_STOP=1 -v admin="$EMAIL" -v slug="$SLUG" -v proj="$PROJECT" -v tok="$V1_SUB_TOK" <<< "
+  WITH w AS (SELECT id FROM workspaces WHERE slug=:'slug'),
+  u AS (
+    INSERT INTO users (id, email, username, password, display_name, token, is_active, last_login_medium, token_updated_at)
+    SELECT gen_random_uuid(), 'v1sub-'||gen_random_uuid()::text||'@example.com', gen_random_uuid()::text, password, 'V1Sub', gen_random_uuid()::text, true, 'email', now()
+    FROM users WHERE email=:'admin' RETURNING id
+  ),
+  wm AS (INSERT INTO workspace_members (id, workspace_id, member_id, role, is_active, view_props, default_props, issue_props, explored_features, getting_started_checklist, tips) SELECT gen_random_uuid(), w.id, u.id, 15, true, '{}', '{}', '{}', '{}', '{}', '{}' FROM w, u),
+  pm AS (INSERT INTO project_members (id, workspace_id, project_id, member_id, role, is_active, view_props, default_props, preferences, sort_order) SELECT gen_random_uuid(), w.id, :'proj'::uuid, u.id, 15, true, '{}', '{}', '{}', 65535 FROM w, u),
+  at AS (INSERT INTO api_tokens (id, token, label, user_type, user_id, workspace_id, is_active, created_at, updated_at) SELECT gen_random_uuid(), :'tok', 'v1sub', 0, u.id, w.id, true, now(), now() FROM w, u)
+  SELECT id FROM u
+" | head -1)
+V1_MEM_PAR=$(curl -fsS -H "X-Api-Key: $V1_SUB_TOK" -H 'content-type: application/json' -d '{"name":"V1MemPar"}' "$BASE$V1/" | jq -r '.id')
+V1_FOR_SUB=$(curl -fsS -H "X-Api-Key: $TOKEN" -H 'content-type: application/json' -d '{"name":"V1AdminSub","parent_id":"'"$V1_MEM_PAR"'"}' "$BASE$V1/" | jq -r '.id')
+curl -fsS -H "X-Api-Key: $TOKEN" "$BASE$V1/$V1_FOR_SUB/" | jq -e --arg p "$V1_MEM_PAR" '.parent == $p' >/dev/null \
+  || { echo "✖ Plane #10554: v1 foreign sub-issue parent not attached" >&2; exit 1; }
+[[ $(curl -s -X DELETE -H "X-Api-Key: $V1_SUB_TOK" -o /dev/null -w '%{http_code}' "$BASE$V1/$V1_MEM_PAR/") == 204 ]] \
+  || { echo "✖ Plane #10554: v1 non-admin parent delete failed" >&2; exit 1; }
+curl -fsS -H "X-Api-Key: $TOKEN" "$BASE$V1/$V1_FOR_SUB/" | jq -e '.parent == null' >/dev/null \
+  || { echo "✖ Plane #10554: v1 foreign sub-issue not detached" >&2; exit 1; }
+v1 DELETE "$V1/$V1_FOR_SUB/"
+v1 DELETE "$V1/$V1_PAR/"
+psql "${DATABASE_URL:-postgres://localhost/saturn}" -X -q -c "DELETE FROM api_tokens WHERE user_id='$V1_SUB_UID'; DELETE FROM project_members WHERE member_id='$V1_SUB_UID'; DELETE FROM workspace_members WHERE member_id='$V1_SUB_UID'"
+echo "✔ Plane #10542/#10554: v1 comment sanitize & foreign sub-issue detach verified"

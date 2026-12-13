@@ -275,8 +275,14 @@ A2_HASH=$(psql "$DB_PARITY_URL" -Atc "SELECT password FROM users WHERE email = '
 LEGACY_PBKDF2='pbkdf2_sha256$1000$abc$d2O18KKBjiNyWKxf7lHXttSlasKRO44Zytmt9CqZ21c='
 psql "$DB_PARITY_URL" -Atc "UPDATE users SET password = '$LEGACY_PBKDF2' WHERE email = '$A2_EMAIL'" >/dev/null
 rm -f "$a2_jar"; a2_jar=$(mktemp)
-a2_in=$(curl -s -o /dev/null -w '%{redirect_url}' -c "$a2_jar" -d "email=$A2_EMAIL&password=hunter2" "$BASE/auth/sign-in/")
-[[ "$a2_in" != *error_code=* ]] || { echo "✖ legacy pbkdf2 sign-in failed: $a2_in" >&2; exit 1; }
+a2_res=$(curl -s -o /dev/null -w '%{http_code}\n%{redirect_url}' -c "$a2_jar" -d "email=$A2_EMAIL&password=hunter2" "$BASE/auth/sign-in/")
+a2_code=${a2_res%%$'\n'*}; a2_in=${a2_res#*$'\n'}
+if [[ "$a2_code" == 429 ]]; then
+  sleep 6
+  a2_res=$(curl -s -o /dev/null -w '%{http_code}\n%{redirect_url}' -c "$a2_jar" -d "email=$A2_EMAIL&password=hunter2" "$BASE/auth/sign-in/")
+  a2_code=${a2_res%%$'\n'*}; a2_in=${a2_res#*$'\n'}
+fi
+[[ "$a2_code" == 302 && "$a2_in" != *error_code=* ]] || { echo "✖ legacy pbkdf2 sign-in failed: $a2_code $a2_in" >&2; exit 1; }
 UPGRADED_HASH=$(psql "$DB_PARITY_URL" -Atc "SELECT password FROM users WHERE email = '$A2_EMAIL'")
 [[ "$UPGRADED_HASH" == argon2\$argon2id\$v=19\$m=19456,t=2,p=1\$* ]] \
   || { echo "✖ legacy password did not upgrade to Argon2id: $UPGRADED_HASH" >&2; exit 1; }

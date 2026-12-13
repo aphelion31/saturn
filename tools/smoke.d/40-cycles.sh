@@ -32,3 +32,10 @@ call POST "/api/workspaces/$SLUG/projects/$PROJECT/user-favorite-cycles/" '{"cyc
 call GET "/api/workspaces/$SLUG/projects/$PROJECT/user-favorite-cycles/"
 call DELETE "/api/workspaces/$SLUG/projects/$PROJECT/user-favorite-cycles/$CYCLE/"
 call DELETE "$C/$CYCLE/"
+
+# Plane #10391: transferring issues to missing target cycle returns 400
+miss_out=$(curl -s -b "$jar" -w '\n%{http_code}' -X POST -H 'content-type: application/json' \
+  -d '{"new_cycle_id":"00000000-0000-0000-0000-000000000099"}' "$BASE$C/$OLD_CYCLE/transfer-issues/")
+[[ "${miss_out##*$'\n'}" == 400 && "${miss_out%$'\n'*}" == *"Target cycle not found"* ]] \
+  || { echo "✖ Plane #10391: missing target cycle -> $miss_out" >&2; exit 1; }
+echo "✔ Plane #10391: transfer-issues to missing cycle -> 400"

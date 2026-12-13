@@ -937,6 +937,9 @@ async fn issue_reaction_create(
     if !issue_in_board_scope(&st.db, &b, issue_id).await? {
         return Err(ApiError::not_found());
     }
+    if !crate::common::is_valid_reaction(&body.reaction) {
+        return Err(ApiError::bad_body(json!({"reaction": ["Invalid reaction"]})));
+    }
 
     let mut tx = st.db.begin().await?;
     let id = Uuid::new_v4();
@@ -1107,6 +1110,9 @@ async fn comment_reaction_create(
 
     if !comment_ok.0 {
         return Err(ApiError::not_found());
+    }
+    if !crate::common::is_valid_reaction(&body.reaction) {
+        return Err(ApiError::bad_body(json!({"reaction": ["Invalid reaction"]})));
     }
 
     let mut tx = st.db.begin().await?;

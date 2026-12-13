@@ -385,7 +385,6 @@ pub const RESTRICTED_SLUGS: &[&str] = &[
     "configuration",
     "initiatives",
     "initiative",
-    "config",
     "workflow",
     "workflows",
     "epics",
@@ -398,6 +397,13 @@ pub const RESTRICTED_SLUGS: &[&str] = &[
     "real-time",
     "one",
     "pages",
+    "business",
+    "pro",
+    "settings",
+    "license",
+    "licenses",
+    "instances",
+    "instance",
     "mobile-login",
     "mobile-logout",
     "mobile-sign-in",
@@ -480,5 +486,11 @@ mod tests {
         assert!(!super::slug_ok("god-mode"));
         assert!(!super::slug_ok("a b"));
         assert!(!super::slug_ok(""));
+
+        let unique: std::collections::HashSet<&str> = super::RESTRICTED_SLUGS.iter().copied().collect();
+        assert_eq!(unique.len(), super::RESTRICTED_SLUGS.len());
+        assert!(!super::slug_ok("instances"));
+        assert!(!super::slug_ok("config"));
+        assert!(!super::slug_ok("settings"));
     }
 }

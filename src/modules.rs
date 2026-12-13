@@ -566,6 +566,7 @@ async fn add_module_issues(
     .bind(p.workspace_id())
     .fetch_one(&mut *tx)
     .await?;
+    let mut pending_notifs = Vec::new();
     for id in valid {
         let result = sqlx::query(
             "INSERT INTO module_issues (issue_id, module_id, project_id, workspace_id, created_by_id, updated_by_id)
@@ -591,9 +592,14 @@ async fn add_module_issues(
                 true,
             )
             .await?;
+            let snaps = crate::notify::snapshots(&mut tx, id, project_id, p.workspace_id()).await?;
+            pending_notifs.push((id, snaps));
         }
     }
     tx.commit().await?;
+    for (id, snaps) in pending_notifs {
+        crate::notify::after_activity(&st, id, project_id, p.workspace_id(), user.id, snaps);
+    }
     created(json!({"message": "success"}))
 }
 

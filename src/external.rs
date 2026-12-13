@@ -597,7 +597,7 @@ async fn run_issue_export_bg(
                 SELECT string_agg(u.first_name || ' ' || u.last_name, ', ')
                 FROM issue_subscribers isub
                 JOIN users u ON u.id = isub.subscriber_id
-                WHERE isub.issue_id = i.id
+                WHERE isub.issue_id = i.id AND isub.deleted_at IS NULL AND u.is_active
             ), '') AS subscribers,
             COALESCE(cb.first_name || ' ' || cb.last_name, '') AS created_by_name,
             COALESCE(i.start_date::text, '') AS start_date,
@@ -611,19 +611,19 @@ async fn run_issue_export_bg(
                 SELECT string_agg(l.name, ', ')
                 FROM issue_labels il
                 JOIN labels l ON l.id = il.label_id
-                WHERE il.issue_id = i.id AND il.deleted_at IS NULL
+                WHERE il.issue_id = i.id AND il.deleted_at IS NULL AND l.deleted_at IS NULL
             ), '') AS labels,
             COALESCE((
                 SELECT string_agg(c.name, ', ')
                 FROM cycle_issues ic
                 JOIN cycles c ON c.id = ic.cycle_id
-                WHERE ic.issue_id = i.id AND ic.deleted_at IS NULL
+                WHERE ic.issue_id = i.id AND ic.deleted_at IS NULL AND c.deleted_at IS NULL
             ), '') AS cycles,
             COALESCE((
                 SELECT string_agg(m.name, ', ')
                 FROM module_issues mi
                 JOIN modules m ON m.id = mi.module_id
-                WHERE mi.issue_id = i.id AND mi.deleted_at IS NULL
+                WHERE mi.issue_id = i.id AND mi.deleted_at IS NULL AND m.deleted_at IS NULL
             ), '') AS modules,
             COALESCE((SELECT count(*)::text FROM issue_links ilnk WHERE ilnk.issue_id = i.id), '0') AS link_count,
             COALESCE((SELECT count(*)::text FROM issue_attachments iatt WHERE iatt.issue_id = i.id), '0') AS attachment_count,
@@ -990,6 +990,17 @@ async fn export_analytics(
         })));
     }
 
+    let mut filters = HashMap::new();
+    if let Value::Object(map) = &body {
+        for (k, v) in map {
+            if !matches!(k.as_str(), "x_axis" | "y_axis" | "segment")
+                && let Some(s) = v.as_str()
+            {
+                filters.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+
     // Build CSV export content in background and send email
     let st_bg = st.clone();
     let email = user.email.clone();
@@ -1001,12 +1012,161 @@ async fn export_analytics(
     let user_id = user.id;
 
     tokio::spawn(async move {
-        run_analytics_export_bg(st_bg, ws_id, slug_bg, email, user_id, x_axis_s, y_axis_s, segment_s).await;
+        run_analytics_export_bg(
+            st_bg, ws_id, slug_bg, email, user_id, x_axis_s, y_axis_s, segment_s, filters,
+        )
+        .await;
     });
 
     Ok(Json(json!({
         "message": format!("Once the export is ready it will be emailed to you at {}", user.email)
     })))
+}
+
+fn analytics_row_label(key: &str) -> &str {
+    match key {
+        "state_id" => "State",
+        "state__group" => "State Group",
+        "labels__id" => "Labels",
+        "assignees__id" => "Assignees",
+        "estimate_point__value" => "Estimate Point",
+        "issue_cycle__cycle_id" => "Cycle",
+        "issue_module__module_id" => "Module",
+        "priority" => "Priority",
+        "start_date" => "Start Date",
+        "target_date" => "Target Date",
+        "created_at" => "Created Date",
+        "completed_at" => "Completed Date",
+        "issue_count" => "Work Item Count",
+        "estimate" => "Estimate",
+        other => other,
+    }
+}
+
+fn resolve_analytics_dimension_name(field: &str, raw: &str, extras: &Value) -> String {
+    let find_in = |detail_key: &str, id_key: &str| -> Option<&serde_json::Map<String, Value>> {
+        extras
+            .get(detail_key)
+            .and_then(Value::as_array)?
+            .iter()
+            .filter_map(Value::as_object)
+            .find(|m| m.get(id_key).and_then(Value::as_str) == Some(raw))
+    };
+    match field {
+        "assignees__id" => find_in("assignee_details", "assignees__id")
+            .map(|m| {
+                format!(
+                    "{} {}",
+                    m.get("assignees__first_name").and_then(Value::as_str).unwrap_or(""),
+                    m.get("assignees__last_name").and_then(Value::as_str).unwrap_or("")
+                )
+                .trim()
+                .to_string()
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| raw.to_string()),
+        "labels__id" => find_in("label_details", "labels__id")
+            .and_then(|m| m.get("labels__name").and_then(Value::as_str))
+            .unwrap_or(raw)
+            .to_string(),
+        "state_id" => find_in("state_details", "state_id")
+            .and_then(|m| m.get("state__name").and_then(Value::as_str))
+            .unwrap_or(raw)
+            .to_string(),
+        "issue_module__module_id" => find_in("module_details", "issue_module__module_id")
+            .and_then(|m| m.get("issue_module__module__name").and_then(Value::as_str))
+            .unwrap_or(raw)
+            .to_string(),
+        "issue_cycle__cycle_id" => find_in("cycle_details", "issue_cycle__cycle_id")
+            .and_then(|m| m.get("issue_cycle__cycle__name").and_then(Value::as_str))
+            .unwrap_or(raw)
+            .to_string(),
+        _ => raw.to_string(),
+    }
+}
+
+fn build_analytics_export_csv(
+    x_axis: &str,
+    y_axis: &str,
+    segment: Option<&str>,
+    distribution: &Value,
+    extras: &Value,
+) -> String {
+    let mut csv = String::new();
+    let x_label = analytics_row_label(x_axis).to_string();
+    let y_label = analytics_row_label(y_axis).to_string();
+    let val_key = if y_axis == "estimate" { "estimate" } else { "count" };
+    let dist_map = distribution.as_object();
+
+    if let Some(seg) = segment {
+        let mut seg_keys: Vec<String> = Vec::new();
+        if let Some(map) = dist_map {
+            for items in map.values() {
+                if let Some(arr) = items.as_array() {
+                    for item in arr {
+                        if let Some(s) = item.get("segment").and_then(Value::as_str)
+                            && !seg_keys.iter().any(|k| k == s)
+                        {
+                            seg_keys.push(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let mut row_zero = vec![x_label, y_label];
+        for sk in &seg_keys {
+            row_zero.push(resolve_analytics_dimension_name(seg, sk, extras));
+        }
+        append_csv_line(&mut csv, row_zero);
+
+        if let Some(map) = dist_map {
+            for (x_key, items) in map {
+                let mut total = 0f64;
+                let mut per_seg: HashMap<&str, &Value> = HashMap::new();
+                if let Some(arr) = items.as_array() {
+                    for item in arr {
+                        if let Some(val) = item.get(val_key) {
+                            total += val.as_f64().unwrap_or(0.0);
+                            if let Some(s) = item.get("segment").and_then(Value::as_str) {
+                                per_seg.insert(s, val);
+                            }
+                        }
+                    }
+                }
+                let total_str = if y_axis == "estimate" {
+                    total.to_string()
+                } else {
+                    (total as i64).to_string()
+                };
+                let mut row = vec![resolve_analytics_dimension_name(x_axis, x_key, extras), total_str];
+                for sk in &seg_keys {
+                    let cell = per_seg
+                        .get(sk.as_str())
+                        .map(|v| v.as_i64().map(|n| n.to_string()).unwrap_or_else(|| v.to_string()))
+                        .unwrap_or_else(|| "0".to_string());
+                    row.push(cell);
+                }
+                append_csv_line(&mut csv, row);
+            }
+        }
+    } else {
+        append_csv_line(&mut csv, [x_label, y_label]);
+        if let Some(map) = dist_map {
+            for (x_key, items) in map {
+                let val_str = items
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|item| item.get(val_key))
+                    .map(|v| v.as_i64().map(|n| n.to_string()).unwrap_or_else(|| v.to_string()))
+                    .unwrap_or_else(|| "0".to_string());
+                append_csv_line(
+                    &mut csv,
+                    [resolve_analytics_dimension_name(x_axis, x_key, extras), val_str],
+                );
+            }
+        }
+    }
+    csv
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1019,78 +1179,19 @@ async fn run_analytics_export_bg(
     x_axis: String,
     y_axis: String,
     segment: Option<String>,
+    filters: HashMap<String, String>,
 ) {
-    let mut csv = String::new();
-    let is_estimate = y_axis == "estimate";
-
-    if let Some(seg) = segment {
-        append_csv_line(&mut csv, [x_axis.clone(), seg.clone(), y_axis.clone()]);
-        // Query issues grouped by x and segment
-        let sql = format!(
-            "SELECT
-                COALESCE({}::text, 'None') AS x_dim,
-                COALESCE({}::text, 'None') AS s_dim,
-                {}::bigint AS val
-             FROM issues i
-             WHERE i.workspace_id = $1 AND i.deleted_at IS NULL AND NOT i.is_draft
-               AND EXISTS (
-                   SELECT 1 FROM project_members pm
-                   WHERE pm.project_id = i.project_id AND pm.member_id = $2
-                     AND pm.is_active AND pm.deleted_at IS NULL
-               )
-             GROUP BY 1, 2
-             ORDER BY 1, 2",
-            analytics_field_expr(&x_axis),
-            analytics_field_expr(&seg),
-            if is_estimate {
-                "COALESCE(sum(i.point), 0)"
-            } else {
-                "count(*)"
-            }
-        );
-        if let Ok(rows) = sqlx::query_as::<_, (String, String, i64)>(&sql)
-            .bind(ws_id)
-            .bind(user_id)
-            .fetch_all(&st.db)
-            .await
-        {
-            for (x_val, s_val, count) in rows {
-                append_csv_line(&mut csv, [x_val, s_val, count.to_string()]);
-            }
+    let mut base = crate::analytics::issue_base(ws_id, user_id, &filters, None);
+    crate::workitems::apply_filters(&mut base, &filters);
+    let csv = match (
+        crate::analytics::run_graph_plot(&st.db, &base, &x_axis, &y_axis, segment.as_deref()).await,
+        crate::analytics::analytics_details(&st.db, &base, &x_axis, segment.as_deref()).await,
+    ) {
+        (Ok(distribution), Ok(extras)) => {
+            build_analytics_export_csv(&x_axis, &y_axis, segment.as_deref(), &distribution, &extras)
         }
-    } else {
-        append_csv_line(&mut csv, [x_axis.clone(), y_axis.clone()]);
-        let sql = format!(
-            "SELECT
-                COALESCE({}::text, 'None') AS x_dim,
-                {}::bigint AS val
-             FROM issues i
-             WHERE i.workspace_id = $1 AND i.deleted_at IS NULL AND NOT i.is_draft
-               AND EXISTS (
-                   SELECT 1 FROM project_members pm
-                   WHERE pm.project_id = i.project_id AND pm.member_id = $2
-                     AND pm.is_active AND pm.deleted_at IS NULL
-               )
-             GROUP BY 1
-             ORDER BY 1",
-            analytics_field_expr(&x_axis),
-            if is_estimate {
-                "COALESCE(sum(i.point), 0)"
-            } else {
-                "count(*)"
-            }
-        );
-        if let Ok(rows) = sqlx::query_as::<_, (String, i64)>(&sql)
-            .bind(ws_id)
-            .bind(user_id)
-            .fetch_all(&st.db)
-            .await
-        {
-            for (x_val, count) in rows {
-                append_csv_line(&mut csv, [x_val, count.to_string()]);
-            }
-        }
-    }
+        _ => String::new(),
+    };
 
     let subject = format!("Saturn Analytics Export - {slug}");
     let text = format!("Attached is your analytics export for workspace {slug}.\n\nCSV Data:\n{csv}");
@@ -1101,32 +1202,6 @@ async fn run_analytics_export_bg(
     );
 
     crate::outbound::send_mail_bg(&st, email, subject, html, text);
-}
-
-fn analytics_field_expr(field: &str) -> &'static str {
-    match field {
-        "state_id" => "i.state_id",
-        "state__group" => "(SELECT s.group FROM states s WHERE s.id = i.state_id)",
-        "priority" => "i.priority",
-        "start_date" => "to_char(i.start_date, 'YYYY-MM')",
-        "target_date" => "to_char(i.target_date, 'YYYY-MM')",
-        "created_at" => "to_char(i.created_at, 'YYYY-MM')",
-        "completed_at" => "to_char(i.completed_at, 'YYYY-MM')",
-        "estimate_point__value" => "(SELECT ep.value::text FROM estimate_points ep WHERE ep.id = i.estimate_point_id)",
-        "labels__id" => {
-            "(SELECT il.label_id::text FROM issue_labels il WHERE il.issue_id = i.id AND il.deleted_at IS NULL LIMIT 1)"
-        }
-        "assignees__id" => {
-            "(SELECT ia.assignee_id::text FROM issue_assignees ia WHERE ia.issue_id = i.id AND ia.deleted_at IS NULL LIMIT 1)"
-        }
-        "issue_cycle__cycle_id" => {
-            "(SELECT ic.cycle_id::text FROM cycle_issues ic WHERE ic.issue_id = i.id AND ic.deleted_at IS NULL LIMIT 1)"
-        }
-        "issue_module__module_id" => {
-            "(SELECT mi.module_id::text FROM module_issues mi WHERE mi.issue_id = i.id AND mi.deleted_at IS NULL LIMIT 1)"
-        }
-        _ => "i.id",
-    }
 }
 
 fn html_escape(s: &str) -> String {
@@ -1312,7 +1387,7 @@ mod tests {
     #[test]
     fn analytics_dimensions() {
         for field in VALID_ANALYTICS_FIELDS {
-            assert!(!analytics_field_expr(field).is_empty());
+            assert!(!analytics_row_label(field).is_empty());
         }
     }
 
@@ -1326,5 +1401,27 @@ mod tests {
             bytes.windows(24).any(|w| w == b"xl/worksheets/sheet1.xml"),
             "missing worksheet XML inside xlsx zip"
         );
+    }
+
+    #[test]
+    fn analytics_export_uses_module_names_in_segmented_headers() {
+        let dist = json!({
+            "state-1": [
+                {"dimension": "state-1", "segment": "mod-1", "count": 2},
+                {"dimension": "state-1", "segment": "mod-2", "count": 1}
+            ]
+        });
+        let extras = json!({
+            "state_details": [{"state_id": "state-1", "state__name": "Todo"}],
+            "label_details": [],
+            "module_details": [
+                {"issue_module__module_id": "mod-1", "issue_module__module__name": "Module Alpha"},
+                {"issue_module__module_id": "mod-2", "issue_module__module__name": "Module Beta"}
+            ]
+        });
+        let csv = build_analytics_export_csv("state_id", "issue_count", Some("issue_module__module_id"), &dist, &extras);
+        let first_line = csv.lines().next().unwrap();
+        assert_eq!(first_line, r#""State","Work Item Count","Module Alpha","Module Beta""#);
+        assert!(csv.contains(r#""Todo","3","2","1""#), "{csv}");
     }
 }

@@ -230,3 +230,18 @@ loc=$(curl -s -o /dev/null -w '%{redirect_url}' -d "email=$m_inv_email&code=$m_i
 
 psql "${DATABASE_URL:-postgres://localhost/saturn}" -X -q -c "UPDATE instance_configurations SET value = '1' WHERE key = 'ENABLE_SIGNUP'; DELETE FROM api_tokens WHERE user_id IN ('$unv_uid','$ver_uid'); DELETE FROM workspace_member_invites WHERE email IN ('$unv_email','$unv_acc_email','$ver_email','$inv_su_email','$m_inv_email'); DELETE FROM workspace_members WHERE member_id IN ('$unv_uid','$uacc_uid','$ver_uid');"
 echo "✔ Plane #10518: invite claim & ENABLE_SIGNUP=0 proof rules verified"
+
+# Plane #10529: workspace logo_asset scoping
+bad_logo=$(curl -s -b "$jar" -o /dev/null -w '%{http_code}' -X PATCH -H 'content-type: application/json' \
+  -d '{"logo_asset":"00000000-0000-0000-0000-000000000099"}' "$BASE/api/workspaces/$SLUG/")
+[[ "$bad_logo" == 400 ]] || { echo "✖ Plane #10529: unknown logo_asset -> $bad_logo (expected 400)" >&2; exit 1; }
+WS_ID_20=$(psql "${DATABASE_URL:-postgres://localhost/saturn}" -Atc "SELECT id FROM workspaces WHERE slug='$SLUG'")
+call POST "/api/assets/v2/workspaces/$SLUG/" "{\"entity_type\":\"WORKSPACE_LOGO\",\"entity_identifier\":\"$WS_ID_20\",\"name\":\"wslogo.png\",\"type\":\"image/png\",\"size\":10}"
+LOGO_ASSET=$(field '.asset_id')
+LOGO_TOK=$(field '.upload_data.fields.token')
+curl -s -o /dev/null -F "token=$LOGO_TOK" -F "file=@-;filename=wslogo.png" "$BASE/api/assets/v2/upload/$LOGO_ASSET/" <<< "logo"
+call PATCH "/api/assets/v2/workspaces/$SLUG/$LOGO_ASSET/" '{}'
+call PATCH "/api/workspaces/$SLUG/" '{"logo_asset":"'"$LOGO_ASSET"'"}'
+call PATCH "/api/workspaces/$SLUG/" '{"logo_asset":null}'
+call DELETE "/api/assets/v2/workspaces/$SLUG/$LOGO_ASSET/"
+echo "✔ Plane #10529: workspace logo_asset scoping verified"
