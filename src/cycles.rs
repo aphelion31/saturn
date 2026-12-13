@@ -383,6 +383,18 @@ async fn update(
     } else {
         b
     };
+    let sort_order = match b.get("sort_order") {
+        None => None,
+        Some(v) => {
+            let Some(n) = v.as_f64().filter(|n| n.is_finite()) else {
+                return Err(ApiError::bad_body(json!({"sort_order": ["A valid number is required."]})));
+            };
+            if n.abs() > 1e9 {
+                return Err(ApiError::bad_body(json!({"sort_order": ["sort_order is out of range."]})));
+            }
+            Some(n)
+        }
+    };
     let name = name_of(&b)?;
     let has_start = b.get("start_date").is_some();
     let has_end = b.get("end_date").is_some();
@@ -423,7 +435,7 @@ async fn update(
     .bind(b.get("logo_props").filter(|v| !v.is_null()))
     .bind(s(&b, "external_source"))
     .bind(s(&b, "external_id"))
-    .bind(b.get("sort_order").and_then(Value::as_f64))
+    .bind(sort_order)
     .bind(pk)
     .fetch_optional(&st.db)
     .await?;

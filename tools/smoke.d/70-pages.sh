@@ -53,6 +53,22 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X PATCH -H "X-Api-Key: $PAGE_MEM_
   || { echo "✖ Plane #10566: non-owner rename failed" >&2; exit 1; }
 [[ $(curl -s -o /dev/null -w '%{http_code}' -X PATCH -H "X-Api-Key: $PAGE_MEM_TOK" -H 'content-type: application/json' -d '{"parent":null}' "$BASE$P/$OWNER_PAGE/") == 200 ]] \
   || { echo "✖ Plane #10566: non-owner same null parent failed" >&2; exit 1; }
+
+# Plane #10562: only page owner or project/workspace admin can lock/unlock a page
+[[ $(curl -s -o /dev/null -w '%{http_code}' -X POST -H "X-Api-Key: $PAGE_MEM_TOK" "$BASE$P/$OWNER_PAGE/lock/") == 400 ]] \
+  || { echo "✖ Plane #10562: non-owner locked someone else's page" >&2; exit 1; }
+[[ $(curl -fsS -b "$jar" "$BASE$P/$OWNER_PAGE/" | jq -r '.is_locked') == "false" ]] \
+  || { echo "✖ Plane #10562: page was locked after 400" >&2; exit 1; }
+[[ $(curl -s -o /dev/null -w '%{http_code}' -X POST -H "X-Api-Key: $PAGE_MEM_TOK" "$BASE$P/$MEM_OWN_PAGE/lock/") == 204 ]] \
+  || { echo "✖ Plane #10562: owner failed to lock own page" >&2; exit 1; }
+[[ $(curl -fsS -H "X-Api-Key: $PAGE_MEM_TOK" "$BASE$P/$MEM_OWN_PAGE/" | jq -r '.is_locked') == "true" ]] \
+  || { echo "✖ Plane #10562: owner lock did not persist" >&2; exit 1; }
+[[ $(curl -s -o /dev/null -w '%{http_code}' -X DELETE -H "X-Api-Key: $PAGE_MEM_TOK" "$BASE$P/$MEM_OWN_PAGE/lock/") == 204 ]] \
+  || { echo "✖ Plane #10562: owner failed to unlock own page" >&2; exit 1; }
+call POST "$P/$MEM_OWN_PAGE/lock/"
+call DELETE "$P/$MEM_OWN_PAGE/lock/"
+echo "✔ Plane #10562: page lock/unlock restricted to owner or admin"
+
 call POST "$P/$MEM_OWN_PAGE/archive/"
 call DELETE "$P/$MEM_OWN_PAGE/"
 call POST "$P/$OWNER_PAGE/archive/"

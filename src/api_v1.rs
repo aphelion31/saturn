@@ -849,6 +849,23 @@ async fn resolve_v1_cycle_owner(
     Ok((true, Some(owner_id)))
 }
 
+const MAX_CYCLE_SORT_ORDER: f64 = 1e9;
+
+fn parse_cycle_sort_order(b: &Value) -> Result<Option<f64>, ApiError> {
+    match b.get("sort_order") {
+        None => Ok(None),
+        Some(v) => {
+            let Some(n) = v.as_f64().filter(|n| n.is_finite()) else {
+                return Err(ApiError::bad_body(json!({"sort_order": ["A valid number is required."]})));
+            };
+            if n.abs() > MAX_CYCLE_SORT_ORDER {
+                return Err(ApiError::bad_body(json!({"sort_order": ["sort_order is out of range."]})));
+            }
+            Ok(Some(n))
+        }
+    }
+}
+
 async fn v1_create_cycle(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -861,6 +878,7 @@ async fn v1_create_cycle(
         .map(str::trim)
         .filter(|v| !v.is_empty() && v.len() <= 255)
         .ok_or_else(|| ApiError::bad("Invalid name"))?;
+    let sort_order = parse_cycle_sort_order(&b)?;
 
     let start = parse_day(&b, "start_date")?;
     let end = parse_day(&b, "end_date")?;
@@ -916,7 +934,7 @@ async fn v1_create_cycle(
         .bind(b.get("logo_props").filter(|v| !v.is_null()))
         .bind(s(&b, "external_source"))
         .bind(s(&b, "external_id"))
-        .bind(b.get("sort_order").and_then(Value::as_f64))
+        .bind(sort_order)
         .bind(owned_by)
         .bind(start)
         .bind(end)
@@ -969,6 +987,7 @@ async fn v1_update_cycle(
     } else {
         b
     };
+    let sort_order = parse_cycle_sort_order(&b)?;
 
     if let Some(n) = b.get("name")
         && n.as_str().is_none_or(|s| s.trim().is_empty() || s.len() > 255)
@@ -1044,7 +1063,7 @@ async fn v1_update_cycle(
         .bind(b.get("logo_props").filter(|v| !v.is_null()))
         .bind(s(&b, "external_source"))
         .bind(s(&b, "external_id"))
-        .bind(b.get("sort_order").and_then(Value::as_f64))
+        .bind(sort_order)
         .bind(has_owned_by)
         .bind(owned_by)
         .execute(&st.db)
@@ -3236,5 +3255,22 @@ mod tests {
 
         let bad_zero = HashMap::from([("cursor".to_string(), "0:0:0".to_string())]);
         assert!(parse_cursor(&bad_zero).is_err());
+    }
+
+    #[test]
+    fn cycle_sort_order_bounds() {
+        assert_eq!(parse_cycle_sort_order(&json!({})).unwrap(), None);
+        assert_eq!(parse_cycle_sort_order(&json!({"sort_order": 5})).unwrap(), Some(5.0));
+        assert_eq!(parse_cycle_sort_order(&json!({"sort_order": -1e9})).unwrap(), Some(-1e9));
+        assert_eq!(parse_cycle_sort_order(&json!({"sort_order": 1e9})).unwrap(), Some(1e9));
+        for bad in [
+            json!({"sort_order": -1e30}),
+            json!({"sort_order": 1e9 + 1.0}),
+            json!({"sort_order": "5"}),
+            json!({"sort_order": null}),
+            json!({"sort_order": true}),
+        ] {
+            assert!(parse_cycle_sort_order(&bad).is_err());
+        }
     }
 }

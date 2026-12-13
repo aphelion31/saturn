@@ -130,8 +130,12 @@ v1_miss=$(curl -s -H "X-Api-Key: $V1_TOKEN" -H 'content-type: application/json' 
 [[ "${v1_miss##*$'\n'}" == 400 && "${v1_miss%$'\n'*}" == *"Target cycle not found"* ]] \
   || { echo "✖ Plane #10391: v1 missing target cycle -> $v1_miss" >&2; exit 1; }
 psql "$DB_V1" -X -q -c "UPDATE cycles SET start_date='2020-01-01', end_date='2020-01-07' WHERE id='$V1_CY'"
+[[ $(curl -s -H "X-Api-Key: $V1_TOKEN" -H 'content-type: application/json' -o /dev/null -w '%{http_code}' -X PATCH -d '{"name":"Hijacked"}' "$BASE/api/v1/workspaces/$SLUG/projects/$PROJECT/cycles/$V1_CY/") == 400 ]] \
+  || { echo "✖ Plane #10556: completed cycle PATCH without sort_order did not 400" >&2; exit 1; }
+[[ $(curl -s -H "X-Api-Key: $V1_TOKEN" -H 'content-type: application/json' -o /dev/null -w '%{http_code}' -X PATCH -d '{"sort_order":-1e30}' "$BASE/api/v1/workspaces/$SLUG/projects/$PROJECT/cycles/$V1_CY/") == 400 ]] \
+  || { echo "✖ Plane #10556: out-of-range sort_order did not 400" >&2; exit 1; }
 call_v1 PATCH "/api/v1/workspaces/$SLUG/projects/$PROJECT/cycles/$V1_CY/" '{"name":"ShouldBeIgnored","sort_order":12345}'
-[[ "$(field '.name')" == "V1OwnerNull" ]] || { echo "✖ Plane #10553: completed cycle name mutated" >&2; exit 1; }
+[[ "$(field '.name')" == "V1OwnerNull" && "$(field '.sort_order')" == "12345" ]] || { echo "✖ Plane #10553/#10556: completed cycle patch mismatch" >&2; exit 1; }
 call_v1 DELETE "/api/v1/workspaces/$SLUG/projects/$PROJECT/cycles/$V1_CY/"
 
 call_v1 POST "/api/v1/workspaces/$SLUG/projects/$PROJECT/modules/" '{"name":"V1ModSortA"}'
