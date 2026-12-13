@@ -651,22 +651,27 @@ async fn versions(
     let (size, page) = if let Some(cursor) = q.get("cursor") {
         let parts: Vec<_> = cursor.split(':').collect();
         if parts.len() != 3 {
-            return Err(ApiError::bad("Invalid cursor"));
+            return Err(ApiError::bad("Invalid cursor parameter."));
         }
-        let size = parts[0]
+        let raw_size = parts[0]
             .parse::<i64>()
-            .map_err(|_| ApiError::bad("Invalid cursor"))?
-            .clamp(1, 1000);
+            .map_err(|_| ApiError::bad("Invalid cursor parameter."))?;
         let page = parts[1]
             .parse::<i64>()
-            .map_err(|_| ApiError::bad("Invalid cursor"))?
-            .max(0);
-        parts[2].parse::<i64>().map_err(|_| ApiError::bad("Invalid cursor"))?;
-        (size, page)
+            .map_err(|_| ApiError::bad("Invalid cursor parameter."))?;
+        parts[2]
+            .parse::<i64>()
+            .map_err(|_| ApiError::bad("Invalid cursor parameter."))?;
+        if raw_size <= 0 || page < 0 {
+            return Err(ApiError::bad("Invalid cursor parameter."));
+        }
+        (raw_size.min(1000), page)
     } else {
         (1000, 0)
     };
-    let offset = page.checked_mul(size).ok_or_else(|| ApiError::bad("Invalid cursor"))?;
+    let offset = page
+        .checked_mul(size)
+        .ok_or_else(|| ApiError::bad("Invalid cursor parameter."))?;
     let table = if description {
         "issue_description_versions"
     } else {
@@ -752,12 +757,29 @@ async fn search_issues(
         .get("issue_id")
         .map(|v| Uuid::parse_str(v).map_err(|_| ApiError::bad("Invalid issue_id")))
         .transpose()?;
+    let (anchor_id, anchor_parent_id): (Option<Uuid>, Option<Uuid>) = if let Some(iid) = issue {
+        let vis = workitems::visible_issue_sql("i", "$3");
+        let row: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(&format!(
+            "SELECT i.id, i.parent_id FROM issues i WHERE i.id = $1 AND i.workspace_id = $2 AND {ACTIVE} AND {vis}"
+        ))
+        .bind(iid)
+        .bind(p.workspace_id())
+        .bind(user.id)
+        .fetch_optional(&st.db)
+        .await?;
+        match row {
+            Some((aid, apid)) => (Some(aid), apid),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
     let module = q
         .get("module")
         .map(|v| Uuid::parse_str(v).map_err(|_| ApiError::bad("Invalid module")))
         .transpose()?;
     let sql = format!(
-        "SELECT jsonb_build_object('name',i.name,'id',i.id,'start_date',i.start_date,'sequence_id',i.sequence_id,'project__name',p.name,'project__identifier',p.identifier,'project_id',p.id,'workspace__slug',$4::text,'state__name',s.name,'state__group',s.group,'state__color',s.color) FROM issues i JOIN projects p ON p.id=i.project_id AND p.workspace_id=i.workspace_id JOIN states s ON s.id=i.state_id AND s.workspace_id=i.workspace_id JOIN project_members pm ON pm.project_id=i.project_id AND pm.workspace_id=i.workspace_id AND pm.member_id=$3 AND pm.is_active AND pm.deleted_at IS NULL WHERE i.workspace_id=$1 AND ($5 OR i.project_id=$2) AND {ACTIVE} AND (pm.role>5 OR p.guest_view_all_features OR i.created_by_id=$3) AND ($6='' OR i.name ILIKE '%'||$6||'%' OR (p.identifier||'-'||i.sequence_id::text) ILIKE '%'||$6||'%') AND (NOT $7 OR $8::uuid IS NULL OR (i.id<>$8 AND i.parent_id IS DISTINCT FROM $8 AND i.id IS DISTINCT FROM (SELECT parent_id FROM issues WHERE id=$8 AND workspace_id=$1 AND project_id=$2 AND deleted_at IS NULL))) AND (NOT $9 OR $8::uuid IS NULL OR (i.id<>$8 AND NOT EXISTS(SELECT 1 FROM issue_relations r WHERE r.workspace_id=$1 AND r.deleted_at IS NULL AND ((r.issue_id=$8 AND r.related_issue_id=i.id) OR (r.related_issue_id=$8 AND r.issue_id=i.id))))) AND (NOT $10 OR NOT EXISTS(SELECT 1 FROM cycle_issues ci WHERE ci.issue_id=i.id AND ci.workspace_id=$1 AND ci.project_id=i.project_id AND ci.deleted_at IS NULL)) AND ($11::uuid IS NULL OR NOT EXISTS(SELECT 1 FROM module_issues mi WHERE mi.issue_id=i.id AND mi.workspace_id=$1 AND mi.project_id=i.project_id AND mi.module_id=$11 AND mi.deleted_at IS NULL)) AND (NOT $12 OR i.target_date IS NULL) AND (NOT $13 OR (i.parent_id IS NULL AND i.id IS DISTINCT FROM $8)) ORDER BY i.created_at DESC LIMIT 100"
+        "SELECT jsonb_build_object('name',i.name,'id',i.id,'start_date',i.start_date,'sequence_id',i.sequence_id,'project__name',p.name,'project__identifier',p.identifier,'project_id',p.id,'workspace__slug',$4::text,'state__name',s.name,'state__group',s.group,'state__color',s.color) FROM issues i JOIN projects p ON p.id=i.project_id AND p.workspace_id=i.workspace_id JOIN states s ON s.id=i.state_id AND s.workspace_id=i.workspace_id JOIN project_members pm ON pm.project_id=i.project_id AND pm.workspace_id=i.workspace_id AND pm.member_id=$3 AND pm.is_active AND pm.deleted_at IS NULL WHERE i.workspace_id=$1 AND ($5 OR i.project_id=$2) AND {ACTIVE} AND (pm.role>5 OR p.guest_view_all_features OR i.created_by_id=$3) AND ($6='' OR i.name ILIKE '%'||$6||'%' OR (p.identifier||'-'||i.sequence_id::text) ILIKE '%'||$6||'%') AND (NOT $7 OR $8::uuid IS NULL OR (i.id<>$8 AND i.parent_id IS DISTINCT FROM $8 AND i.id IS DISTINCT FROM $14)) AND (NOT $9 OR $8::uuid IS NULL OR (i.id<>$8 AND NOT EXISTS(SELECT 1 FROM issue_relations r WHERE r.workspace_id=$1 AND r.deleted_at IS NULL AND ((r.issue_id=$8 AND r.related_issue_id=i.id) OR (r.related_issue_id=$8 AND r.issue_id=i.id))))) AND (NOT $10 OR NOT EXISTS(SELECT 1 FROM cycle_issues ci WHERE ci.issue_id=i.id AND ci.workspace_id=$1 AND ci.project_id=i.project_id AND ci.deleted_at IS NULL)) AND ($11::uuid IS NULL OR NOT EXISTS(SELECT 1 FROM module_issues mi WHERE mi.issue_id=i.id AND mi.workspace_id=$1 AND mi.project_id=i.project_id AND mi.module_id=$11 AND mi.deleted_at IS NULL)) AND (NOT $12 OR i.target_date IS NULL) AND (NOT $13 OR (i.parent_id IS NULL AND ($8::uuid IS NULL OR (i.id<>$8 AND i.id IS DISTINCT FROM $14)))) ORDER BY i.created_at DESC LIMIT 100"
     );
     json_rows(
         sqlx::query_scalar(&sql)
@@ -768,12 +790,13 @@ async fn search_issues(
             .bind(wide)
             .bind(search)
             .bind(q.get("parent").is_some_and(|v| v == "true"))
-            .bind(issue)
+            .bind(anchor_id)
             .bind(q.get("issue_relation").is_some_and(|v| v == "true"))
             .bind(q.get("cycle").is_some_and(|v| v == "true"))
             .bind(module)
             .bind(q.get("target_date").is_some_and(|v| v == "none"))
-            .bind(q.get("sub_issue").is_some_and(|v| v == "true")),
+            .bind(q.get("sub_issue").is_some_and(|v| v == "true"))
+            .bind(anchor_parent_id),
         &st.db,
     )
     .await
@@ -1140,10 +1163,14 @@ async fn identifier_detail(
     let seq: i32 = seq.parse().map_err(|_| ApiError::bad("Invalid issue identifier"))?;
     let ws = require_workspace(&st.db, &user, &slug).await?;
     let pid: Uuid = sqlx::query_scalar(
-        "SELECT id FROM projects WHERE workspace_id=$1 AND upper(identifier)=upper($2) AND deleted_at IS NULL",
+        "SELECT p.id FROM projects p
+         JOIN project_members pm ON pm.project_id=p.id AND pm.workspace_id=p.workspace_id
+           AND pm.member_id=$3 AND pm.is_active AND pm.deleted_at IS NULL
+         WHERE p.workspace_id=$1 AND upper(p.identifier)=upper($2) AND p.deleted_at IS NULL",
     )
     .bind(ws.workspace_id)
     .bind(project)
+    .bind(user.id)
     .fetch_optional(&st.db)
     .await?
     .ok_or_else(ApiError::not_found)?;
@@ -1693,8 +1720,8 @@ async fn reaction_create(
     let (slug, pid, id) = path;
     let p = reaction_context(&st, &user, &slug, pid, id, comment).await?;
     let code = s(&body, "reaction")
-        .filter(|v| !v.is_empty() && v.len() <= 255)
-        .ok_or_else(|| ApiError::bad("Invalid reaction"))?;
+        .filter(|v| crate::common::is_valid_reaction(v))
+        .ok_or_else(|| ApiError::bad_body(serde_json::json!({"reaction": ["Invalid reaction"]})))?;
     let sql = if comment {
         "INSERT INTO comment_reactions (workspace_id,project_id,comment_id,actor_id,reaction,created_by_id,updated_by_id) VALUES ($1,$2,$3,$4,$5,$4,$4) RETURNING id"
     } else {
@@ -1965,6 +1992,10 @@ async fn comment_update(
     let activities = crate::notify::snapshots(&mut tx, issue, project, p.workspace_id()).await?;
     tx.commit().await?;
     crate::notify::after_activity(&st, issue, project, p.workspace_id(), user.id, activities);
+    let mut saved_body = body.clone();
+    if let (Some(obj), Some(clean_html)) = (saved_body.as_object_mut(), html.as_deref()) {
+        obj.insert("comment_html".into(), serde_json::json!(clean_html));
+    }
     crate::webhook_out::emit_with_changes(
         &st,
         p.workspace_id(),
@@ -1972,7 +2003,7 @@ async fn comment_update(
         "updated",
         serde_json::json!({"id": comment}),
         user.id,
-        crate::webhook_out::changes(&webhook_before, &body),
+        crate::webhook_out::changes(&webhook_before, &saved_body),
     );
     comment_detail(State(st), user, Path((slug, project, issue, comment))).await
 }
@@ -2371,6 +2402,32 @@ pub(crate) async fn update(
     detail(State(st), user, Path((slug, project_id, issue_id)), Query(HashMap::new())).await
 }
 
+pub(crate) async fn detach_sub_issues_not_created_by(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    issue_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let mut seen = std::collections::HashSet::from([issue_id]);
+    let mut frontier = vec![issue_id];
+    while !frontier.is_empty() {
+        sqlx::query(
+            "UPDATE issues SET parent_id = NULL, updated_at = now()
+             WHERE parent_id = ANY($1) AND deleted_at IS NULL AND created_by_id IS DISTINCT FROM $2",
+        )
+        .bind(&frontier)
+        .bind(user_id)
+        .execute(&mut **tx)
+        .await?;
+        let children: Vec<Uuid> =
+            sqlx::query_scalar("SELECT id FROM issues WHERE parent_id = ANY($1) AND deleted_at IS NULL")
+                .bind(&frontier)
+                .fetch_all(&mut **tx)
+                .await?;
+        frontier = children.into_iter().filter(|id| seen.insert(*id)).collect();
+    }
+    Ok(())
+}
+
 async fn destroy(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -2379,11 +2436,32 @@ async fn destroy(
     let p = require_project(&st.db, &user, &slug, project_id).await?;
     p.require(&[ADMIN, MEMBER, GUEST])?;
     let mut tx = st.db.begin().await?;
-    let result = sqlx::query("UPDATE issues SET deleted_at=now(), updated_at=now(), updated_by_id=$4 WHERE id=$1 AND project_id=$2 AND workspace_id=$3 AND deleted_at IS NULL AND ($5 OR created_by_id=$4)")
-        .bind(issue_id).bind(project_id).bind(p.workspace_id()).bind(user.id).bind(p.role == ADMIN || p.ws.is_admin()).execute(&mut *tx).await?;
-    if result.rows_affected() == 0 {
+    let is_admin = p.role == ADMIN || p.ws.is_admin();
+    let target: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM issues WHERE id=$1 AND project_id=$2 AND workspace_id=$3 AND deleted_at IS NULL AND ($5 OR created_by_id=$4) FOR UPDATE",
+    )
+    .bind(issue_id)
+    .bind(project_id)
+    .bind(p.workspace_id())
+    .bind(user.id)
+    .bind(is_admin)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if target.is_none() {
         return Err(ApiError::not_found());
     }
+    if !is_admin {
+        detach_sub_issues_not_created_by(&mut tx, issue_id, user.id).await?;
+    }
+    sqlx::query(
+        "UPDATE issues SET deleted_at=now(), updated_at=now(), updated_by_id=$4 WHERE id=$1 AND project_id=$2 AND workspace_id=$3 AND deleted_at IS NULL",
+    )
+    .bind(issue_id)
+    .bind(project_id)
+    .bind(p.workspace_id())
+    .bind(user.id)
+    .execute(&mut *tx)
+    .await?;
     let mut event = crate::activity::ActivityEvent::new(
         issue_id,
         project_id,

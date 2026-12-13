@@ -56,9 +56,20 @@ pub fn set_cookie(st: &AppState, name: &str, key: Option<&str>, max_age: i64) ->
     }
 }
 
+pub const ADMIN_SESSION_KEY: &str = "_plane_god_mode";
+
+fn session_user_id(v: &Value, require_admin: bool) -> Option<Uuid> {
+    if require_admin && v.get(ADMIN_SESSION_KEY).and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    v.get("_auth_user_id")
+        .and_then(Value::as_str)
+        .and_then(|s| Uuid::parse_str(s).ok())
+}
+
 /// Look up a live session and return its user id. Also checks `_auth_user_hash`, so changing a
 /// password signs out every other session, as Django does.
-pub async fn load(st: &AppState, key: &str) -> Result<Option<Uuid>, ApiError> {
+pub async fn load(st: &AppState, key: &str, require_admin: bool) -> Result<Option<Uuid>, ApiError> {
     let row: Option<(String,)> =
         sqlx::query_as("SELECT session_data FROM sessions WHERE session_key = $1 AND expire_date > now()")
             .bind(key)
@@ -68,11 +79,7 @@ pub async fn load(st: &AppState, key: &str) -> Result<Option<Uuid>, ApiError> {
     let Some(v) = decode(&st.cfg.secret_key, &data) else {
         return Ok(None);
     };
-    let Some(uid) = v
-        .get("_auth_user_id")
-        .and_then(Value::as_str)
-        .and_then(|s| Uuid::parse_str(s).ok())
-    else {
+    let Some(uid) = session_user_id(&v, require_admin) else {
         return Ok(None);
     };
     if let Some(h) = v.get("_auth_user_hash").and_then(Value::as_str) {
@@ -101,6 +108,7 @@ pub async fn create(st: &AppState, user_id: Uuid, admin: bool, device_info: Valu
     });
     if admin {
         data["_session_expiry"] = json!(ADMIN_AGE_SECS);
+        data[ADMIN_SESSION_KEY] = json!(true);
     }
     let key = random_key();
     let age = if admin { ADMIN_AGE_SECS } else { AGE_SECS };
@@ -360,5 +368,20 @@ mod tests {
             auth_hash("x", "pw"),
             "3980b987111709c6588c468dfc20fc84ac40d78f1095e4a7db71d7c3ad75a250"
         );
+    }
+
+    #[test]
+    fn admin_session_requires_god_mode_flag() {
+        let uid = Uuid::new_v4();
+        let app_data = json!({ "_auth_user_id": uid.to_string() });
+        let false_flag = json!({ "_auth_user_id": uid.to_string(), "_plane_god_mode": false });
+        let str_flag = json!({ "_auth_user_id": uid.to_string(), "_plane_god_mode": "true" });
+        let admin_data = json!({ "_auth_user_id": uid.to_string(), "_plane_god_mode": true });
+
+        assert_eq!(session_user_id(&app_data, false), Some(uid));
+        assert_eq!(session_user_id(&app_data, true), None);
+        assert_eq!(session_user_id(&false_flag, true), None);
+        assert_eq!(session_user_id(&str_flag, true), None);
+        assert_eq!(session_user_id(&admin_data, true), Some(uid));
     }
 }

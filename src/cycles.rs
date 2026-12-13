@@ -1314,9 +1314,15 @@ async fn transfer(
     let Some(new_id) = uuid_of(&b, "new_cycle_id") else {
         return Err(ApiError::bad("New Cycle Id is required"));
     };
-    let new_end = cycle_end(&st.db, p.workspace_id(), project_id, new_id)
-        .await
-        .map_err(|_| ApiError::bad("The cycle where the issues are transferred is already completed"))?;
+    let new_cycle: Option<(Option<DateTime<Utc>>,)> = sqlx::query_as(
+        "SELECT end_date FROM cycles WHERE id = $1 AND project_id = $2 AND workspace_id = $3 AND deleted_at IS NULL",
+    )
+    .bind(new_id)
+    .bind(project_id)
+    .bind(p.workspace_id())
+    .fetch_optional(&st.db)
+    .await?;
+    let (new_end,) = new_cycle.ok_or_else(|| ApiError::bad("Target cycle not found"))?;
     if new_end.is_some_and(|e| e < Utc::now()) {
         return Err(ApiError::bad(
             "The cycle where the issues are transferred is already completed",

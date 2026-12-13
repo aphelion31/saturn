@@ -1280,118 +1280,210 @@ async fn list_recent_visits(
 
 // Timezones
 
-async fn list_timezones() -> ApiResult {
-    // Static curated IANA timezones in Plane's shape
-    static TIMEZONES: &[(&str, &str, &str, &str)] = &[
-        ("Pacific/Midway", "Midway Island", "UTC-11:00", "GMT-11:00"),
-        ("Pacific/Honolulu", "Hawaii", "UTC-10:00", "GMT-10:00"),
-        ("America/Anchorage", "Alaska", "UTC-09:00", "GMT-09:00"),
-        (
-            "America/Los_Angeles",
-            "Pacific Time (US and Canada)",
-            "UTC-08:00",
-            "GMT-08:00",
-        ),
-        ("America/Tijuana", "Baja California", "UTC-08:00", "GMT-08:00"),
-        (
-            "America/Denver",
-            "Mountain Time (US and Canada)",
-            "UTC-07:00",
-            "GMT-07:00",
-        ),
-        ("America/Phoenix", "Arizona", "UTC-07:00", "GMT-07:00"),
-        (
-            "America/Chicago",
-            "Central Time (US and Canada)",
-            "UTC-06:00",
-            "GMT-06:00",
-        ),
-        (
-            "America/Mexico_City",
-            "Guadalajara, Mexico City, Monterrey",
-            "UTC-06:00",
-            "GMT-06:00",
-        ),
-        (
-            "America/New_York",
-            "Eastern Time (US and Canada)",
-            "UTC-05:00",
-            "GMT-05:00",
-        ),
-        ("America/Bogota", "Bogota", "UTC-05:00", "GMT-05:00"),
-        ("America/Lima", "Lima", "UTC-05:00", "GMT-05:00"),
-        ("America/Halifax", "Atlantic Time (Canada)", "UTC-04:00", "GMT-04:00"),
-        ("America/Santiago", "Santiago", "UTC-04:00", "GMT-04:00"),
-        ("America/Buenos_Aires", "Buenos Aires", "UTC-03:00", "GMT-03:00"),
-        ("America/Sao_Paulo", "Brasilia", "UTC-03:00", "GMT-03:00"),
-        (
-            "Atlantic/South_Georgia",
-            "South Georgia and the South Sandwich Islands",
-            "UTC-02:00",
-            "GMT-02:00",
-        ),
-        ("Atlantic/Azores", "Azores", "UTC-01:00", "GMT-01:00"),
-        ("Atlantic/Cape_Verde", "Cape Verde Islands", "UTC-01:00", "GMT-01:00"),
-        ("Europe/London", "London, Edinburgh, Dublin", "UTC+00:00", "GMT+00:00"),
-        ("UTC", "UTC", "UTC+00:00", "GMT+00:00"),
-        (
-            "Europe/Paris",
-            "Central European Time (Berlin, Rome, Paris)",
-            "UTC+01:00",
-            "GMT+01:00",
-        ),
-        ("Africa/Lagos", "West Central Africa, Lagos", "UTC+01:00", "GMT+01:00"),
-        ("Europe/Athens", "Athens, Bucharest, Istanbul", "UTC+02:00", "GMT+02:00"),
-        ("Africa/Cairo", "Cairo", "UTC+02:00", "GMT+02:00"),
-        ("Africa/Johannesburg", "Harare, Pretoria", "UTC+02:00", "GMT+02:00"),
-        ("Europe/Moscow", "Moscow, St. Petersburg", "UTC+03:00", "GMT+03:00"),
-        ("Asia/Riyadh", "Kuwait, Riyadh", "UTC+03:00", "GMT+03:00"),
-        ("Asia/Tehran", "Tehran", "UTC+03:30", "GMT+03:30"),
-        ("Asia/Dubai", "Abu Dhabi, Muscat", "UTC+04:00", "GMT+04:00"),
-        ("Asia/Kabul", "Kabul", "UTC+04:30", "GMT+04:30"),
-        ("Asia/Karachi", "Islamabad, Karachi", "UTC+05:00", "GMT+05:00"),
-        (
-            "Asia/Kolkata",
-            "Chennai, Kolkata, Mumbai, New Delhi",
-            "UTC+05:30",
-            "GMT+05:30",
-        ),
-        ("Asia/Kathmandu", "Kathmandu", "UTC+05:45", "GMT+05:45"),
-        ("Asia/Dhaka", "Astana, Dhaka", "UTC+06:00", "GMT+06:00"),
-        ("Asia/Bangkok", "Bangkok, Hanoi, Jakarta", "UTC+07:00", "GMT+07:00"),
-        ("Asia/Singapore", "Kuala Lumpur, Singapore", "UTC+08:00", "GMT+08:00"),
-        (
-            "Asia/Shanghai",
-            "Beijing, Chongqing, Hong Kong, Urumqi",
-            "UTC+08:00",
-            "GMT+08:00",
-        ),
-        ("Asia/Tokyo", "Osaka, Sapporo, Tokyo", "UTC+09:00", "GMT+09:00"),
-        ("Asia/Seoul", "Seoul", "UTC+09:00", "GMT+09:00"),
-        (
-            "Australia/Sydney",
-            "Canberra, Melbourne, Sydney",
-            "UTC+10:00",
-            "GMT+10:00",
-        ),
-        ("Pacific/Guam", "Guam, Port Moresby", "UTC+10:00", "GMT+10:00"),
-        ("Pacific/Noumea", "New Caledonia", "UTC+11:00", "GMT+11:00"),
-        ("Pacific/Auckland", "Auckland, Wellington", "UTC+12:00", "GMT+12:00"),
-        ("Pacific/Fiji", "Fiji", "UTC+12:00", "GMT+12:00"),
-        ("Pacific/Tongatapu", "Nuku'alofa", "UTC+13:00", "GMT+13:00"),
-    ];
+const TIMEZONE_LOCATIONS: &[(&str, &str)] = &[
+    ("Midway Island", "Pacific/Midway"),
+    ("American Samoa", "Pacific/Pago_Pago"),
+    ("Hawaii", "Pacific/Honolulu"),
+    ("Aleutian Islands", "America/Adak"),
+    ("Marquesas Islands", "Pacific/Marquesas"),
+    ("Alaska", "America/Anchorage"),
+    ("Gambier Islands", "Pacific/Gambier"),
+    ("Pacific Time (US and Canada)", "America/Los_Angeles"),
+    ("Baja California", "America/Tijuana"),
+    ("Mountain Time (US and Canada)", "America/Denver"),
+    ("Arizona", "America/Phoenix"),
+    ("Chihuahua, Mazatlan", "America/Chihuahua"),
+    ("Central Time (US and Canada)", "America/Chicago"),
+    ("Saskatchewan", "America/Regina"),
+    ("Guadalajara, Mexico City, Monterrey", "America/Mexico_City"),
+    ("Tegucigalpa, Honduras", "America/Tegucigalpa"),
+    ("Costa Rica", "America/Costa_Rica"),
+    ("Guatemala", "America/Guatemala"),
+    ("San Salvador, El Salvador", "America/El_Salvador"),
+    ("Managua, Nicaragua", "America/Managua"),
+    ("Belize", "America/Belize"),
+    ("Eastern Time (US and Canada)", "America/New_York"),
+    ("Lima", "America/Lima"),
+    ("Bogota", "America/Bogota"),
+    ("Quito", "America/Guayaquil"),
+    ("Panama", "America/Panama"),
+    ("Chetumal", "America/Cancun"),
+    ("Caracas (Old Venezuela Time)", "America/Caracas"),
+    ("Atlantic Time (Canada)", "America/Halifax"),
+    ("Caracas", "America/Caracas"),
+    ("Santiago", "America/Santiago"),
+    ("La Paz", "America/La_Paz"),
+    ("Manaus", "America/Manaus"),
+    ("Georgetown", "America/Guyana"),
+    ("Bermuda", "Atlantic/Bermuda"),
+    ("Newfoundland Time (Canada)", "America/St_Johns"),
+    ("Buenos Aires", "America/Argentina/Buenos_Aires"),
+    ("Brasilia", "America/Sao_Paulo"),
+    ("Greenland", "America/Godthab"),
+    ("Montevideo", "America/Montevideo"),
+    ("Falkland Islands", "Atlantic/Stanley"),
+    ("South Georgia and the South Sandwich Islands", "Atlantic/South_Georgia"),
+    ("Azores", "Atlantic/Azores"),
+    ("Cape Verde Islands", "Atlantic/Cape_Verde"),
+    ("Dublin", "Europe/Dublin"),
+    ("Reykjavik", "Atlantic/Reykjavik"),
+    ("Lisbon", "Europe/Lisbon"),
+    ("Monrovia", "Africa/Monrovia"),
+    ("Casablanca", "Africa/Casablanca"),
+    ("Central European Time (Berlin, Rome, Paris)", "Europe/Paris"),
+    ("West Central Africa", "Africa/Lagos"),
+    ("Algiers", "Africa/Algiers"),
+    ("Lagos", "Africa/Lagos"),
+    ("Tunis", "Africa/Tunis"),
+    ("Eastern European Time (Cairo, Helsinki, Kyiv)", "Europe/Kyiv"),
+    ("Athens", "Europe/Athens"),
+    ("Jerusalem", "Asia/Jerusalem"),
+    ("Johannesburg", "Africa/Johannesburg"),
+    ("Harare, Pretoria", "Africa/Harare"),
+    ("Moscow Time", "Europe/Moscow"),
+    ("Baghdad", "Asia/Baghdad"),
+    ("Nairobi", "Africa/Nairobi"),
+    ("Kuwait, Riyadh", "Asia/Riyadh"),
+    ("Tehran", "Asia/Tehran"),
+    ("Abu Dhabi", "Asia/Dubai"),
+    ("Baku", "Asia/Baku"),
+    ("Yerevan", "Asia/Yerevan"),
+    ("Astrakhan", "Europe/Astrakhan"),
+    ("Tbilisi", "Asia/Tbilisi"),
+    ("Mauritius", "Indian/Mauritius"),
+    ("Kabul", "Asia/Kabul"),
+    ("Islamabad", "Asia/Karachi"),
+    ("Karachi", "Asia/Karachi"),
+    ("Tashkent", "Asia/Tashkent"),
+    ("Yekaterinburg", "Asia/Yekaterinburg"),
+    ("Maldives", "Indian/Maldives"),
+    ("Chagos", "Indian/Chagos"),
+    ("Chennai", "Asia/Kolkata"),
+    ("Kolkata", "Asia/Kolkata"),
+    ("Mumbai", "Asia/Kolkata"),
+    ("New Delhi", "Asia/Kolkata"),
+    ("Sri Jayawardenepura", "Asia/Colombo"),
+    ("Kathmandu", "Asia/Kathmandu"),
+    ("Dhaka", "Asia/Dhaka"),
+    ("Almaty", "Asia/Almaty"),
+    ("Bishkek", "Asia/Bishkek"),
+    ("Thimphu", "Asia/Thimphu"),
+    ("Yangon (Rangoon)", "Asia/Yangon"),
+    ("Cocos Islands", "Indian/Cocos"),
+    ("Bangkok", "Asia/Bangkok"),
+    ("Hanoi", "Asia/Ho_Chi_Minh"),
+    ("Jakarta", "Asia/Jakarta"),
+    ("Novosibirsk", "Asia/Novosibirsk"),
+    ("Krasnoyarsk", "Asia/Krasnoyarsk"),
+    ("Beijing", "Asia/Shanghai"),
+    ("Singapore", "Asia/Singapore"),
+    ("Perth", "Australia/Perth"),
+    ("Hong Kong", "Asia/Hong_Kong"),
+    ("Ulaanbaatar", "Asia/Ulaanbaatar"),
+    ("Palau", "Pacific/Palau"),
+    ("Eucla", "Australia/Eucla"),
+    ("Tokyo", "Asia/Tokyo"),
+    ("Seoul", "Asia/Seoul"),
+    ("Yakutsk", "Asia/Yakutsk"),
+    ("Adelaide", "Australia/Adelaide"),
+    ("Darwin", "Australia/Darwin"),
+    ("Sydney", "Australia/Sydney"),
+    ("Brisbane", "Australia/Brisbane"),
+    ("Guam", "Pacific/Guam"),
+    ("Vladivostok", "Asia/Vladivostok"),
+    ("Tahiti", "Pacific/Tahiti"),
+    ("Lord Howe Island", "Australia/Lord_Howe"),
+    ("Solomon Islands", "Pacific/Guadalcanal"),
+    ("Magadan", "Asia/Magadan"),
+    ("Norfolk Island", "Pacific/Norfolk"),
+    ("Bougainville Island", "Pacific/Bougainville"),
+    ("Chokurdakh", "Asia/Srednekolymsk"),
+    ("Auckland", "Pacific/Auckland"),
+    ("Wellington", "Pacific/Auckland"),
+    ("Fiji Islands", "Pacific/Fiji"),
+    ("Anadyr", "Asia/Anadyr"),
+    ("Chatham Islands", "Pacific/Chatham"),
+    ("Nuku'alofa", "Pacific/Tongatapu"),
+    ("Samoa", "Pacific/Apia"),
+    ("Kiritimati Island", "Pacific/Kiritimati"),
+];
 
-    let list: Vec<Value> = TIMEZONES
+fn build_timezones(now: chrono::DateTime<chrono::Utc>) -> Vec<Value> {
+    use chrono::Offset;
+    let mut entries: Vec<(i32, &str, Value)> = TIMEZONE_LOCATIONS
         .iter()
-        .map(|(val, label, utc, gmt)| {
-            json!({
-                "value": val,
-                "label": label,
-                "utc_offset": utc,
-                "gmt_offset": gmt,
-            })
+        .filter_map(|&(label, tz_id)| {
+            let tz: chrono_tz::Tz = tz_id.parse().ok()?;
+            let dt = now.with_timezone(&tz);
+            let secs = dt.offset().fix().local_minus_utc();
+            let offset = dt.format("%:z").to_string();
+            Some((
+                secs,
+                label,
+                json!({
+                    "utc_offset": format!("UTC{offset}"),
+                    "gmt_offset": format!("GMT{offset}"),
+                    "value": tz_id,
+                    "label": label,
+                }),
+            ))
         })
         .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    entries.into_iter().map(|(_, _, v)| v).collect()
+}
 
-    Ok(Json(json!({ "timezones": list })))
+async fn list_timezones() -> ApiResult {
+    Ok(Json(json!({ "timezones": build_timezones(chrono::Utc::now()) })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn all_timezones_parse_and_include_central_america() {
+        let now = chrono::Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).unwrap();
+        let list = build_timezones(now);
+        assert_eq!(list.len(), TIMEZONE_LOCATIONS.len());
+        for expected in [
+            "America/Guatemala",
+            "America/El_Salvador",
+            "America/Managua",
+            "America/Belize",
+            "America/Panama",
+        ] {
+            assert!(
+                list.iter().any(|item| item["value"] == expected),
+                "missing timezone {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn negative_half_hour_and_dst_offsets_match_plane() {
+        let jan = chrono::Utc.with_ymd_and_hms(2026, 1, 15, 12, 0, 0).unwrap();
+        let jul = chrono::Utc.with_ymd_and_hms(2026, 7, 15, 12, 0, 0).unwrap();
+
+        let by_val = |list: &[Value], tz: &str| -> String {
+            list.iter()
+                .find(|v| v["value"] == tz)
+                .unwrap()["utc_offset"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        let jan_list = build_timezones(jan);
+        assert_eq!(by_val(&jan_list, "Pacific/Marquesas"), "UTC-09:30");
+        assert_eq!(by_val(&jan_list, "America/St_Johns"), "UTC-03:30");
+        assert_eq!(by_val(&jan_list, "Asia/Kolkata"), "UTC+05:30");
+        assert_eq!(by_val(&jan_list, "Asia/Kathmandu"), "UTC+05:45");
+        assert_eq!(by_val(&jan_list, "America/Los_Angeles"), "UTC-08:00");
+        assert_eq!(by_val(&jan_list, "Atlantic/Reykjavik"), "UTC+00:00");
+
+        let jul_list = build_timezones(jul);
+        assert_eq!(by_val(&jul_list, "America/St_Johns"), "UTC-02:30");
+    }
 }

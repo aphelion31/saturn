@@ -1002,6 +1002,77 @@ async fn validate_project_members(db: &sqlx::PgPool, workspace: Uuid, body: &Val
     Ok(())
 }
 
+async fn validate_project_cover_asset(
+    db: &sqlx::PgPool,
+    workspace_id: Uuid,
+    project_id: Option<Uuid>,
+    body: &Value,
+) -> Result<(bool, Option<Uuid>), ApiError> {
+    let Some(val) = body.get("cover_image_asset") else {
+        return Ok((false, None));
+    };
+    if val.is_null() {
+        return Ok((true, None));
+    }
+    let Some(pid) = project_id else {
+        return Err(ApiError::bad_body(json!({"cover_image_asset": ["Invalid asset."]})));
+    };
+    let Some(asset_id) = val.as_str().and_then(|s| Uuid::parse_str(s).ok()) else {
+        return Err(ApiError::bad_body(json!({"cover_image_asset": ["Invalid asset."]})));
+    };
+    let valid: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM file_assets
+            WHERE id = $1 AND workspace_id = $2 AND project_id = $3
+              AND entity_type = 'PROJECT_COVER' AND deleted_at IS NULL AND NOT is_deleted
+        )",
+    )
+    .bind(asset_id)
+    .bind(workspace_id)
+    .bind(pid)
+    .fetch_one(db)
+    .await?;
+    if !valid {
+        return Err(ApiError::bad_body(json!({"cover_image_asset": ["Invalid asset."]})));
+    }
+    Ok((true, Some(asset_id)))
+}
+
+async fn validate_project_estimate(
+    db: &sqlx::PgPool,
+    workspace_id: Uuid,
+    project_id: Option<Uuid>,
+    body: &Value,
+) -> Result<(bool, Option<Uuid>), ApiError> {
+    let Some(val) = body.get("estimate") else {
+        return Ok((false, None));
+    };
+    if val.is_null() {
+        return Ok((true, None));
+    }
+    let Some(pid) = project_id else {
+        return Err(ApiError::bad_body(json!({"estimate": ["Invalid estimate."]})));
+    };
+    let Some(est_id) = val.as_str().and_then(|s| Uuid::parse_str(s).ok()) else {
+        return Err(ApiError::bad_body(json!({"estimate": ["Invalid estimate."]})));
+    };
+    let valid: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM estimates
+            WHERE id = $1 AND project_id = $2 AND workspace_id = $3 AND deleted_at IS NULL
+        )",
+    )
+    .bind(est_id)
+    .bind(pid)
+    .bind(workspace_id)
+    .fetch_one(db)
+    .await?;
+    if !valid {
+        return Err(ApiError::bad_body(json!({"estimate": ["Invalid estimate."]})));
+    }
+    Ok((true, Some(est_id)))
+}
+
 async fn update(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -1013,17 +1084,60 @@ async fn update(
         require_project(&st.db, &user, &slug, id).await?.require(&[ADMIN])?;
     }
     validate_project_members(&st.db, ws.workspace_id, &b).await?;
+    let (has_estimate, estimate_id) = validate_project_estimate(&st.db, ws.workspace_id, Some(id), &b).await?;
+    let (has_cover, cover_id) = validate_project_cover_asset(&st.db, ws.workspace_id, Some(id), &b).await?;
+    let intake_view = b
+        .get("intake_view")
+        .or_else(|| b.get("inbox_view"))
+        .and_then(Value::as_bool);
     let webhook_before = crate::webhook_out::model_data(&st.db, "project", id, ws.workspace_id).await?;
-    let has_estimate = b.get("estimate").is_some();
-    let estimate_id = uuid_of(&b, "estimate");
-    let result = sqlx::query("UPDATE projects SET name=COALESCE($3,name), description=COALESCE($4,description), network=COALESCE($5,network), estimate_id=CASE WHEN $7 THEN $8 ELSE estimate_id END, project_lead_id=CASE WHEN $9 THEN $10 ELSE project_lead_id END, default_assignee_id=CASE WHEN $11 THEN $12 ELSE default_assignee_id END, updated_by_id=$6, updated_at=now() WHERE id=$1 AND workspace_id=$2 AND deleted_at IS NULL AND archived_at IS NULL")
-        .bind(id).bind(ws.workspace_id).bind(s(&b,"name")).bind(s(&b,"description"))
-        .bind(b.get("network").and_then(Value::as_i64).map(|n| n as i16)).bind(user.id)
-        .bind(has_estimate).bind(estimate_id).bind(b.get("project_lead").is_some()).bind(uuid_of(&b,"project_lead"))
-        .bind(b.get("default_assignee").is_some()).bind(uuid_of(&b,"default_assignee")).execute(&st.db).await?;
-    if result.rows_affected() == 0 {
+    let mut tx = st.db.begin().await?;
+    let proj_name: Option<String> = sqlx::query_scalar(
+        "UPDATE projects SET name=COALESCE($3,name), description=COALESCE($4,description), network=COALESCE($5,network),
+            estimate_id=CASE WHEN $7 THEN $8 ELSE estimate_id END,
+            project_lead_id=CASE WHEN $9 THEN $10 ELSE project_lead_id END,
+            default_assignee_id=CASE WHEN $11 THEN $12 ELSE default_assignee_id END,
+            cover_image_asset_id=CASE WHEN $13 THEN $14 ELSE cover_image_asset_id END,
+            cover_image=CASE WHEN $13 AND $14 IS NULL THEN '' ELSE cover_image END,
+            intake_view=COALESCE($15, intake_view),
+            updated_by_id=$6, updated_at=now()
+         WHERE id=$1 AND workspace_id=$2 AND deleted_at IS NULL AND archived_at IS NULL
+         RETURNING name",
+    )
+    .bind(id)
+    .bind(ws.workspace_id)
+    .bind(s(&b, "name"))
+    .bind(s(&b, "description"))
+    .bind(b.get("network").and_then(Value::as_i64).map(|n| n as i16))
+    .bind(user.id)
+    .bind(has_estimate)
+    .bind(estimate_id)
+    .bind(b.get("project_lead").is_some())
+    .bind(uuid_of(&b, "project_lead"))
+    .bind(b.get("default_assignee").is_some())
+    .bind(uuid_of(&b, "default_assignee"))
+    .bind(has_cover)
+    .bind(cover_id)
+    .bind(intake_view)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(proj_name) = proj_name else {
         return Err(ApiError::not_found());
+    };
+    if intake_view == Some(true) {
+        sqlx::query(
+            "INSERT INTO intakes (id, name, description, is_default, view_props, logo_props, project_id, workspace_id, created_by_id, updated_by_id)
+             SELECT gen_random_uuid(), $1 || ' Intake', '', true, '{}'::jsonb, '{}'::jsonb, $2, $3, $4, $4
+             WHERE NOT EXISTS (SELECT 1 FROM intakes WHERE project_id = $2 AND is_default AND deleted_at IS NULL)",
+        )
+        .bind(&proj_name)
+        .bind(id)
+        .bind(ws.workspace_id)
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
     }
+    tx.commit().await?;
     crate::webhook_out::emit_with_changes(
         &st,
         ws.workspace_id,
@@ -1066,6 +1180,8 @@ async fn create(
     let ws = require_workspace(&st.db, &user, &slug).await?;
     ws.require(&[ADMIN, MEMBER])?;
     validate_project_members(&st.db, ws.workspace_id, &b).await?;
+    validate_project_estimate(&st.db, ws.workspace_id, None, &b).await?;
+    validate_project_cover_asset(&st.db, ws.workspace_id, None, &b).await?;
     let name = s(&b, "name")
         .map(str::trim)
         .filter(|x| !x.is_empty())
@@ -1217,10 +1333,15 @@ pub async fn create_project(
     extra: &Value,
 ) -> Result<Uuid, ApiError> {
     let identifier = identifier.trim().to_uppercase();
+    let intake_view = extra
+        .get("intake_view")
+        .or_else(|| extra.get("inbox_view"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let (id,): (Uuid,) = sqlx::query_as(
         "INSERT INTO projects (name, identifier, workspace_id, created_by_id, updated_by_id, description, network,
-                               project_lead_id, logo_props, timezone, default_assignee_id)
-         VALUES ($1, $2, $3, $4, $4, COALESCE($5, ''), COALESCE($6, 2), $7, COALESCE($8, '{}'::jsonb), COALESCE($9, 'UTC'), $10)
+                               project_lead_id, logo_props, timezone, default_assignee_id, intake_view)
+         VALUES ($1, $2, $3, $4, $4, COALESCE($5, ''), COALESCE($6, 2), $7, COALESCE($8, '{}'::jsonb), COALESCE($9, 'UTC'), $10, $11)
          RETURNING id",
     )
     .bind(name)
@@ -1233,6 +1354,7 @@ pub async fn create_project(
     .bind(extra.get("logo_props"))
     .bind(s(extra, "timezone"))
     .bind(uuid_of(extra, "default_assignee"))
+    .bind(intake_view)
     .fetch_one(&mut *tx)
     .await?;
     sqlx::query("INSERT INTO project_identifiers (name, project_id, workspace_id, created_by_id, updated_by_id) VALUES ($1, $2, $3, $4, $4)")
@@ -1295,16 +1417,18 @@ pub async fn create_project(
         .await?;
     }
     crate::states::create_defaults(tx, workspace_id, id, user_id).await?;
-    sqlx::query(
-        "INSERT INTO intakes (id, name, description, is_default, view_props, logo_props, project_id, workspace_id, created_by_id, updated_by_id)
-         VALUES (gen_random_uuid(), $1 || ' Intake', '', true, '{}'::jsonb, '{}'::jsonb, $2, $3, $4, $4)",
-    )
-    .bind(name)
-    .bind(id)
-    .bind(workspace_id)
-    .bind(user_id)
-    .execute(&mut *tx)
-    .await?;
+    if intake_view {
+        sqlx::query(
+            "INSERT INTO intakes (id, name, description, is_default, view_props, logo_props, project_id, workspace_id, created_by_id, updated_by_id)
+             VALUES (gen_random_uuid(), $1 || ' Intake', '', true, '{}'::jsonb, '{}'::jsonb, $2, $3, $4, $4)",
+        )
+        .bind(name)
+        .bind(id)
+        .bind(workspace_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+    }
     Ok(id)
 }
 

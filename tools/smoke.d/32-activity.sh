@@ -11,10 +11,10 @@ ACT_STATE=$(psql "${DATABASE_URL:-postgres://localhost/saturn}" -Atc "select id 
 call PATCH "$A/issues/$ACT_ISSUE/" "{\"state_id\":\"$ACT_STATE\"}"
 call POST "$A/issues/$ACT_ISSUE/comments/" '{"comment_html":"<p>Activity smoke</p>"}'
 ACT_COMMENT=$(field '.id')
-call POST "$A/issues/$ACT_ISSUE/reactions/" '{"reaction":"thumbs_up"}'
-call DELETE "$A/issues/$ACT_ISSUE/reactions/thumbs_up/"
-call POST "$A/comments/$ACT_COMMENT/reactions/" '{"reaction":"heart"}'
-call DELETE "$A/comments/$ACT_COMMENT/reactions/heart/"
+call POST "$A/issues/$ACT_ISSUE/reactions/" '{"reaction":"128077"}'
+call DELETE "$A/issues/$ACT_ISSUE/reactions/128077/"
+call POST "$A/comments/$ACT_COMMENT/reactions/" '{"reaction":"10084"}'
+call DELETE "$A/comments/$ACT_COMMENT/reactions/10084/"
 call POST "$A/issues/" '{"name":"Activity related"}'
 ACT_OTHER=$(field '.id')
 call POST "$A/issues/$ACT_ISSUE/issue-relation/" "{\"relation_type\":\"blocked_by\",\"issues\":[\"$ACT_OTHER\"]}"

@@ -393,14 +393,26 @@ async fn group_values(db: &PgPool, field: &str, scope: Scope, base: &Base) -> Re
     Ok(q.fetch_all(db).await?)
 }
 
-fn parse_cursor(c: Option<&str>) -> (i64, bool) {
+fn parse_cursor(c: Option<&str>) -> Result<(i64, bool), ApiError> {
     // "<limit>:<page>:<is_prev>"
-    let Some(c) = c else { return (0, false) };
+    let Some(c) = c else { return Ok((0, false)) };
     let parts: Vec<&str> = c.split(':').collect();
     if parts.len() != 3 {
-        return (0, false);
+        return Err(ApiError::bad("Invalid cursor parameter."));
     }
-    (parts[1].parse().unwrap_or(0).max(0), parts[2] == "1")
+    let page_size = parts[0]
+        .parse::<i64>()
+        .map_err(|_| ApiError::bad("Invalid cursor parameter."))?;
+    let page = parts[1]
+        .parse::<i64>()
+        .map_err(|_| ApiError::bad("Invalid cursor parameter."))?;
+    parts[2]
+        .parse::<i64>()
+        .map_err(|_| ApiError::bad("Invalid cursor parameter."))?;
+    if page_size <= 0 || page < 0 {
+        return Err(ApiError::bad("Invalid cursor parameter."));
+    }
+    Ok((page, parts[2] == "1"))
 }
 
 /// Paginated, optionally grouped work-item list with Plane's response envelope.
@@ -422,7 +434,7 @@ pub async fn list_with(
         .and_then(|v| v.parse().ok())
         .unwrap_or(1000)
         .clamp(1, 1000);
-    let (page, _) = parse_cursor(q.get("cursor").map(String::as_str));
+    let (page, _) = parse_cursor(q.get("cursor").map(String::as_str))?;
     let order = order_sql(q.get("order_by").map(String::as_str).unwrap_or("-created_at"));
     let group_by = q
         .get("group_by")
@@ -569,8 +581,11 @@ mod tests {
 
     #[test]
     fn cursor_and_order() {
-        assert_eq!(parse_cursor(Some("100:2:0")), (2, false));
-        assert_eq!(parse_cursor(Some("junk")), (0, false));
+        assert_eq!(parse_cursor(None).unwrap(), (0, false));
+        assert_eq!(parse_cursor(Some("100:2:0")).unwrap(), (2, false));
+        for bad in ["abc", "10:0", "x:0:0", "0:0:0", "-5:0:0", "10:-1:0"] {
+            assert!(parse_cursor(Some(bad)).is_err(), "expected error for {bad:?}");
+        }
         assert_eq!(order_sql("-created_at"), "i.created_at DESC");
         assert!(order_sql("; drop table x").starts_with("i.created_at"));
     }

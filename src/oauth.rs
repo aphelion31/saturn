@@ -387,21 +387,24 @@ async fn complete(
         Value::Number(n) => n.to_string(),
         _ => return Err(fail()),
     };
-    let existing: Option<(Uuid, bool, bool, bool)> = sqlx::query_as(
-        "SELECT id,is_active,is_bot,last_logout_time IS NOT NULL FROM users WHERE lower(email)=$1 LIMIT 1",
+    let existing: Option<(Uuid, bool, bool, bool, bool)> = sqlx::query_as(
+        "SELECT id,is_active,is_bot,last_logout_time IS NOT NULL,is_email_verified FROM users WHERE lower(email)=$1 LIMIT 1",
     )
     .bind(&email)
     .fetch_optional(&st.db)
     .await
     .map_err(|_| fail())?;
-    let id = if let Some((id, active, bot, logged_out)) = existing {
+    let (id, flip_autoset) = if let Some((id, active, bot, logged_out, was_verified)) = existing {
         if bot {
             return Err(("BOT_USER_LOGIN_FORBIDDEN".into(), 5017));
         }
         if !active && logged_out {
             return Err(("USER_ACCOUNT_DEACTIVATED".into(), 5019));
         }
-        id
+        let flip = auth::claim_unverified_on_autoset_login(st, id, was_verified)
+            .await
+            .map_err(|_| fail())?;
+        (id, flip)
     } else {
         if outbound::config(st, "ENABLE_SIGNUP", "1").await == "0" {
             let invited: bool = sqlx::query_scalar(
@@ -433,7 +436,7 @@ async fn complete(
             .execute(&st.db)
             .await
             .map_err(|_| fail())?;
-        id
+        (id, false)
     };
     let was_inactive: bool = sqlx::query_scalar("SELECT NOT is_active FROM users WHERE id=$1")
         .bind(id)
@@ -441,10 +444,11 @@ async fn complete(
         .await
         .map_err(|_| fail())?;
     sqlx::query(
-        "UPDATE users SET is_active=true, is_email_verified = is_email_verified OR is_password_autoset, last_login_medium=$2 WHERE id=$1",
+        "UPDATE users SET is_active=true, is_email_verified=true, is_password_autoset = is_password_autoset OR $3, last_login_medium=$2, updated_at=now() WHERE id=$1",
     )
         .bind(id)
         .bind(&p.name)
+        .bind(flip_autoset)
         .execute(&st.db)
         .await
         .map_err(|_| fail())?;

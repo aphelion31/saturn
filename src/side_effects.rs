@@ -318,10 +318,19 @@ async fn crawl_link_metadata(url: &str) -> Value {
     })
 }
 
+const CRAWL_TIME_LIMIT: Duration = Duration::from_secs(30);
+
+async fn crawl_with_limit(url: &str, limit: Duration) -> Option<Value> {
+    tokio::time::timeout(limit, crawl_link_metadata(url)).await.ok()
+}
+
 /// Port of Plane's `crawl_work_item_link_title`.
 pub fn spawn_crawl_work_item_link_title(st: AppState, workspace_id: Uuid, link_id: Uuid, url: String) {
     tokio::spawn(async move {
-        let metadata = crawl_link_metadata(&url).await;
+        let Some(metadata) = crawl_with_limit(&url, CRAWL_TIME_LIMIT).await else {
+            tracing::warn!(%link_id, %url, "work item link crawl exceeded hard time limit");
+            return;
+        };
         if let Err(e) = sqlx::query(
             "UPDATE issue_links SET metadata = $1, updated_at = now()
              WHERE id = $2 AND workspace_id = $3 AND deleted_at IS NULL",
@@ -786,5 +795,12 @@ mod tests {
         let rewritten = replace_image_component_srcs(&html, &[(asset_old.to_string(), asset_new.to_string())]);
         assert!(rewritten.contains(&format!(r#"src="{asset_new}""#)));
         assert!(!rewritten.contains(&asset_old.to_string()));
+    }
+
+    #[tokio::test]
+    async fn crawl_limit_constant_and_timeout() {
+        assert_eq!(CRAWL_TIME_LIMIT, Duration::from_secs(30));
+        let res = tokio::time::timeout(Duration::from_millis(10), std::future::pending::<Value>()).await;
+        assert!(res.is_err());
     }
 }

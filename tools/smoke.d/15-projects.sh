@@ -158,3 +158,25 @@ deact_out=$(curl -s -b "$jar" -w '\n%{http_code}' -X POST -H 'content-type: appl
   || { echo "✖ Plane #10508: deactivated project_lead -> $deact_out" >&2; exit 1; }
 psql "${DATABASE_URL:-postgres://localhost/saturn}" -X -q -c "UPDATE projects SET project_lead_id = NULL WHERE project_lead_id = '$LEAD_GUEST_ID'; DELETE FROM project_members WHERE member_id = '$LEAD_GUEST_ID'; DELETE FROM project_user_properties WHERE user_id = '$LEAD_GUEST_ID'; DELETE FROM workspace_members WHERE member_id = '$LEAD_GUEST_ID'; DELETE FROM profiles WHERE user_id = '$LEAD_GUEST_ID'; DELETE FROM user_notification_preferences WHERE user_id = '$LEAD_GUEST_ID'; DELETE FROM users WHERE id = '$LEAD_GUEST_ID';"
 echo "✔ Plane #10508: guest project_lead stays role 5 and deactivated member rejected"
+
+# Plane #10529/#10547/#10580: project cover_image_asset & estimate cross-workspace/project scoping
+bad_cov=$(curl -s -b "$jar" -o /dev/null -w '%{http_code}' -X PATCH -H 'content-type: application/json' \
+  -d '{"cover_image_asset":"00000000-0000-0000-0000-000000000099"}' "$BASE/api/workspaces/$SLUG/projects/$PROJECT/")
+[[ "$bad_cov" == 400 ]] || { echo "✖ Plane #10529: unknown cover_image_asset -> $bad_cov (expected 400)" >&2; exit 1; }
+call POST "/api/assets/v2/workspaces/$SLUG/" '{"entity_type":"PROJECT_COVER","entity_identifier":"'"$PROJECT"'","name":"cov.png","type":"image/png","size":10}'
+COV_ASSET=$(field '.asset_id')
+COV_TOK=$(field '.upload_data.fields.token')
+curl -s -o /dev/null -F "token=$COV_TOK" -F "file=@-;filename=cov.png" "$BASE/api/assets/v2/upload/$COV_ASSET/" <<< "cov"
+call PATCH "/api/assets/v2/workspaces/$SLUG/$COV_ASSET/" '{}'
+call PATCH "/api/workspaces/$SLUG/projects/$PROJECT/" '{"cover_image_asset":"'"$COV_ASSET"'"}'
+call PATCH "/api/workspaces/$SLUG/projects/$PROJECT/" '{"cover_image_asset":null}'
+call DELETE "/api/assets/v2/workspaces/$SLUG/$COV_ASSET/"
+bad_est=$(curl -s -b "$jar" -o /dev/null -w '%{http_code}' -X PATCH -H 'content-type: application/json' \
+  -d '{"estimate":"00000000-0000-0000-0000-000000000099"}' "$BASE/api/workspaces/$SLUG/projects/$PROJECT/")
+[[ "$bad_est" == 400 ]] || { echo "✖ Plane #10580: foreign estimate -> $bad_est (expected 400)" >&2; exit 1; }
+call POST "/api/workspaces/$SLUG/projects/$PROJECT/estimates/" '{"estimate":{"name":"SmokeEst","type":"categories"},"estimate_points":[{"key":1,"value":"1"}]}'
+OWN_EST=$(field '.id')
+call PATCH "/api/workspaces/$SLUG/projects/$PROJECT/" '{"estimate":"'"$OWN_EST"'"}'
+call PATCH "/api/workspaces/$SLUG/projects/$PROJECT/" '{"estimate":null}'
+call DELETE "/api/workspaces/$SLUG/projects/$PROJECT/estimates/$OWN_EST/"
+echo "✔ Plane #10529/#10547/#10580: project cover_image_asset & estimate scoping verified"

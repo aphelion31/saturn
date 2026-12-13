@@ -152,7 +152,7 @@ const TOKEN_READ_JSON: &str = "jsonb_build_object('id', t.id, 'label', t.label, 
     'user', t.user_id, 'user_type', t.user_type, 'workspace', t.workspace_id, 'expired_at', t.expired_at,
     'last_used', t.last_used, 'created_at', t.created_at, 'updated_at', t.updated_at, 'deleted_at', t.deleted_at,
     'created_by', t.created_by_id, 'updated_by', t.updated_by_id,
-    'is_active', (t.expired_at IS NULL OR t.expired_at > now()))";
+    'is_active', (t.is_active AND (t.expired_at IS NULL OR t.expired_at > now())))";
 
 async fn tokens_list(State(st): State<AppState>, user: CurrentUser) -> ApiResult {
     json_rows(
