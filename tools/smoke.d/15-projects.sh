@@ -180,3 +180,55 @@ call PATCH "/api/workspaces/$SLUG/projects/$PROJECT/" '{"estimate":"'"$OWN_EST"'
 call PATCH "/api/workspaces/$SLUG/projects/$PROJECT/" '{"estimate":null}'
 call DELETE "/api/workspaces/$SLUG/projects/$PROJECT/estimates/$OWN_EST/"
 echo "✔ Plane #10529/#10547/#10580: project cover_image_asset & estimate scoping verified"
+
+# Plane #10544: project member add integer role, duplicate check, and equal/higher role protection
+DB_PM=${DATABASE_URL:-postgres://localhost/saturn}
+PM_ADMIN_TOK="pm-adm-tok-$RANDOM-$RANDOM"
+read -r PM_ADMIN_UID PM_PEER_UID PM_GUEST_UID PM_MEM_UID < <(psql "$DB_PM" -At -v ON_ERROR_STOP=1 -v admin="$EMAIL" -v slug="$SLUG" -v proj="$PROJECT" -v tok="$PM_ADMIN_TOK" <<< "
+  WITH w AS (SELECT id FROM workspaces WHERE slug=:'slug'),
+  u_adm AS (INSERT INTO users (id, email, username, password, display_name, token, is_active, last_login_medium, token_updated_at) SELECT gen_random_uuid(), 'pmadm-'||gen_random_uuid()::text||'@example.com', gen_random_uuid()::text, password, 'PmAdm', gen_random_uuid()::text, true, 'email', now() FROM users WHERE email=:'admin' RETURNING id),
+  u_peer AS (INSERT INTO users (id, email, username, password, display_name, token, is_active, last_login_medium, token_updated_at) SELECT gen_random_uuid(), 'pmpeer-'||gen_random_uuid()::text||'@example.com', gen_random_uuid()::text, password, 'PmPeer', gen_random_uuid()::text, true, 'email', now() FROM users WHERE email=:'admin' RETURNING id),
+  u_gst AS (INSERT INTO users (id, email, username, password, display_name, token, is_active, last_login_medium, token_updated_at) SELECT gen_random_uuid(), 'pmgst-'||gen_random_uuid()::text||'@example.com', gen_random_uuid()::text, password, 'PmGst', gen_random_uuid()::text, true, 'email', now() FROM users WHERE email=:'admin' RETURNING id),
+  u_mem AS (INSERT INTO users (id, email, username, password, display_name, token, is_active, last_login_medium, token_updated_at) SELECT gen_random_uuid(), 'pmmem-'||gen_random_uuid()::text||'@example.com', gen_random_uuid()::text, password, 'PmMem', gen_random_uuid()::text, true, 'email', now() FROM users WHERE email=:'admin' RETURNING id),
+  wm AS (
+    INSERT INTO workspace_members (id, workspace_id, member_id, role, is_active, view_props, default_props, issue_props, explored_features, getting_started_checklist, tips)
+    SELECT gen_random_uuid(), w.id, x.id, x.r, true, '{}', '{}', '{}', '{}', '{}', '{}'
+    FROM w, (
+      SELECT id, 15 AS r FROM u_adm UNION ALL
+      SELECT id, 15 AS r FROM u_peer UNION ALL
+      SELECT id, 5 AS r FROM u_gst UNION ALL
+      SELECT id, 15 AS r FROM u_mem
+    ) x
+  ),
+  pm AS (
+    INSERT INTO project_members (id, workspace_id, project_id, member_id, role, is_active, view_props, default_props, preferences, sort_order)
+    SELECT gen_random_uuid(), w.id, :'proj'::uuid, x.id, 20, true, '{}', '{}', '{}', 65535
+    FROM w, (SELECT id FROM u_adm UNION ALL SELECT id FROM u_peer) x
+  ),
+  at AS (
+    INSERT INTO api_tokens (id, token, label, user_type, user_id, workspace_id, is_active, created_at, updated_at)
+    SELECT gen_random_uuid(), :'tok', 'pmadm', 0, u_adm.id, w.id, true, now(), now() FROM w, u_adm
+  )
+  SELECT u_adm.id::text || ' ' || u_peer.id::text || ' ' || u_gst.id::text || ' ' || u_mem.id::text FROM u_adm, u_peer, u_gst, u_mem
+" | head -1)
+PM_URL="$BASE/api/workspaces/$SLUG/projects/$PROJECT/members/"
+for bad_role in 20 '"20"' 20.0 true 7; do
+  code=$(curl -s -H "X-Api-Key: $PM_ADMIN_TOK" -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' \
+    -d '{"members":[{"member_id":"'"$PM_GUEST_UID"'","role":'"$bad_role"'}]}' "$PM_URL")
+  [[ "$code" == 400 ]] || { echo "✖ Plane #10544: guest add role $bad_role -> $code (expected 400)" >&2; exit 1; }
+done
+code=$(curl -s -H "X-Api-Key: $PM_ADMIN_TOK" -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' \
+  -d '{"members":[{"member_id":"'"$PM_GUEST_UID"'","role":20},{"member_id":"'"$PM_GUEST_UID"'","role":5}]}' "$PM_URL")
+[[ "$code" == 400 ]] || { echo "✖ Plane #10544: duplicate member_id -> $code (expected 400)" >&2; exit 1; }
+code=$(curl -s -H "X-Api-Key: $PM_ADMIN_TOK" -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' \
+  -d '{"members":[{"member_id":"'"$PM_PEER_UID"'","role":5}]}' "$PM_URL")
+[[ "$code" == 400 ]] || { echo "✖ Plane #10544: peer admin demote -> $code (expected 400)" >&2; exit 1; }
+[[ $(psql "$DB_PM" -Atc "SELECT role FROM project_members WHERE project_id='$PROJECT' AND member_id='$PM_PEER_UID' AND deleted_at IS NULL") == 20 ]] \
+  || { echo "✖ Plane #10544: peer admin role changed" >&2; exit 1; }
+code=$(curl -s -H "X-Api-Key: $PM_ADMIN_TOK" -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' \
+  -d '{"members":[{"member_id":"'"$PM_GUEST_UID"'","role":5},{"member_id":"'"$PM_MEM_UID"'"}]}' "$PM_URL")
+[[ "$code" == 201 ]] || { echo "✖ Plane #10544: valid add -> $code (expected 201)" >&2; exit 1; }
+[[ $(psql "$DB_PM" -Atc "SELECT count(*) FROM project_members WHERE project_id='$PROJECT' AND member_id IN ('$PM_GUEST_UID','$PM_MEM_UID') AND role=5 AND deleted_at IS NULL") == 2 ]] \
+  || { echo "✖ Plane #10544: valid added roles != 5" >&2; exit 1; }
+psql "$DB_PM" -X -q -c "DELETE FROM api_tokens WHERE user_id='$PM_ADMIN_UID'; DELETE FROM project_members WHERE member_id IN ('$PM_ADMIN_UID','$PM_PEER_UID','$PM_GUEST_UID','$PM_MEM_UID'); DELETE FROM project_user_properties WHERE user_id IN ('$PM_ADMIN_UID','$PM_PEER_UID','$PM_GUEST_UID','$PM_MEM_UID'); DELETE FROM workspace_members WHERE member_id IN ('$PM_ADMIN_UID','$PM_PEER_UID','$PM_GUEST_UID','$PM_MEM_UID')"
+echo "✔ Plane #10544: project member add integer role, duplicate, and peer protection verified"
