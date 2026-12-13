@@ -27,10 +27,12 @@ status=$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" -H 'content-type: appl
 # Plane #10533: claiming unverified password account via magic sign-in or password reset revokes old password, sessions & API tokens
 claim_email="claim-$RANDOM-$RANDOM@example.com"
 claim_jar=$(mktemp)
-curl -s -o /dev/null -c "$claim_jar" -d "email=$claim_email&password=ClaimPass-2026!" "$BASE/auth/sign-up/"
+curl -fsS -H 'content-type: application/json' -d '{"email":"'"$claim_email"'"}' "$BASE/auth/magic-generate/" >/dev/null
+claim_init_code=$(psql "${DATABASE_URL:-postgres://localhost/saturn}" -Atc "SELECT token FROM saturn_magic_codes WHERE key = 'magic_$claim_email'")
+curl -s -o /dev/null -c "$claim_jar" -d "email=$claim_email&code=$claim_init_code" "$BASE/auth/magic-sign-up/"
 claim_uid=$(psql "${DATABASE_URL:-postgres://localhost/saturn}" -Atc "SELECT id FROM users WHERE email = '$claim_email'")
 [[ -n "$claim_uid" ]] || { echo "✖ Plane #10533: sign-up user not created" >&2; exit 1; }
-psql "${DATABASE_URL:-postgres://localhost/saturn}" -X -q -c "UPDATE users SET is_email_verified = false WHERE id = '$claim_uid'"
+psql "${DATABASE_URL:-postgres://localhost/saturn}" -X -q -c "UPDATE users SET is_email_verified = false, is_password_autoset = false WHERE id = '$claim_uid'"
 claim_tok=$(curl -fsS -b "$claim_jar" -H 'content-type: application/json' -d '{"label":"unverified-tok"}' "$BASE/api/users/api-tokens/" | jq -r '.token')
 [[ -n "$claim_tok" && "$claim_tok" != "null" ]] || { echo "✖ Plane #10533: token create failed" >&2; exit 1; }
 curl -fsS -H 'content-type: application/json' -d '{"email":"'"$claim_email"'"}' "$BASE/auth/magic-generate/" >/dev/null
