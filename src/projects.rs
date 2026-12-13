@@ -340,6 +340,29 @@ async fn accept_invite(
     ))
 }
 
+fn parse_member_additions(members: &[Value]) -> Result<Vec<(Uuid, i16)>, ApiError> {
+    let mut seen = std::collections::HashSet::with_capacity(members.len());
+    let mut parsed = Vec::with_capacity(members.len());
+    for member in members {
+        if !member.is_object() {
+            return Err(ApiError::bad("Invalid member"));
+        }
+        let id = uuid_of(member, "member_id").ok_or_else(|| ApiError::bad("Invalid member_id"))?;
+        let role = match member.get("role") {
+            None => 5,
+            Some(v) => v
+                .as_i64()
+                .filter(|r| [5, 15, 20].contains(r))
+                .ok_or_else(|| ApiError::bad("Invalid role"))? as i16,
+        };
+        if !seen.insert(id) {
+            return Err(ApiError::bad("Each member can only be added once"));
+        }
+        parsed.push((id, role));
+    }
+    Ok(parsed)
+}
+
 async fn add_members(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -354,24 +377,43 @@ async fn add_members(
         .and_then(Value::as_array)
         .filter(|v| !v.is_empty())
         .ok_or_else(|| ApiError::bad("At least one member is required"))?;
+    let parsed = parse_member_additions(requested)?;
     let mut tx = st.db.begin().await?;
-    for member in requested {
-        let id = uuid_of(member, "member_id").ok_or_else(|| ApiError::bad("Invalid member"))?;
-        let role = member.get("role").and_then(Value::as_i64).unwrap_or(5);
-        if ![5, 15, 20].contains(&role) {
-            return Err(ApiError::bad("Invalid role"));
+    for &(id, role) in &parsed {
+        let ws_role: i16 = sqlx::query_scalar(
+            "SELECT role FROM workspace_members WHERE workspace_id=$1 AND member_id=$2 AND is_active AND deleted_at IS NULL",
+        )
+        .bind(p.workspace_id())
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| ApiError::bad("Invalid workspace member"))?;
+        if ws_role == 20 && role != 20 {
+            return Err(ApiError::bad(
+                "You cannot add a user with role lower than the workspace role",
+            ));
+        }
+        if ws_role == 5 && role != 5 {
+            return Err(ApiError::bad(
+                "You cannot add a user with role higher than the workspace role",
+            ));
         }
         if !ws.is_admin() {
-            let existing:Option<i16>=sqlx::query_scalar("SELECT role FROM project_members WHERE workspace_id=$1 AND project_id=$2 AND member_id=$3 AND is_active AND deleted_at IS NULL").bind(p.workspace_id()).bind(project).bind(id).fetch_optional(&mut *tx).await?;
-            if role >= 20 || existing.is_some_and(|r| r >= 20) {
-                return Err(ApiError::forbidden());
+            let existing: Option<i16> = sqlx::query_scalar(
+                "SELECT role FROM project_members WHERE workspace_id=$1 AND project_id=$2 AND member_id=$3 AND is_active AND deleted_at IS NULL",
+            )
+            .bind(p.workspace_id())
+            .bind(project)
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if existing.is_some_and(|r| r != role && r >= p.role) {
+                return Err(ApiError::bad(
+                    "You cannot update the role of a member with a role equal to or higher than your own",
+                ));
             }
         }
-        let ws_role:i16=sqlx::query_scalar("SELECT role FROM workspace_members WHERE workspace_id=$1 AND member_id=$2 AND is_active AND deleted_at IS NULL").bind(p.workspace_id()).bind(id).fetch_optional(&mut *tx).await?.ok_or_else(|| ApiError::bad("Invalid workspace member"))?;
-        if (ws_role == 20 && role != 20) || (ws_role == 5 && role != 5) {
-            return Err(ApiError::bad("Invalid role for workspace member"));
-        }
-        sqlx::query("INSERT INTO project_members (workspace_id,project_id,member_id,role,created_by_id,updated_by_id) VALUES ($1,$2,$3,$4,$5,$5) ON CONFLICT (project_id,member_id) WHERE deleted_at IS NULL DO UPDATE SET role=EXCLUDED.role,is_active=true,updated_at=now(),updated_by_id=EXCLUDED.updated_by_id").bind(p.workspace_id()).bind(project).bind(id).bind(role as i16).bind(user.id).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO project_members (workspace_id,project_id,member_id,role,created_by_id,updated_by_id) VALUES ($1,$2,$3,$4,$5,$5) ON CONFLICT (project_id,member_id) WHERE deleted_at IS NULL DO UPDATE SET role=EXCLUDED.role,is_active=true,updated_at=now(),updated_by_id=EXCLUDED.updated_by_id").bind(p.workspace_id()).bind(project).bind(id).bind(role).bind(user.id).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO project_user_properties (workspace_id,project_id,user_id,created_by_id,updated_by_id) VALUES ($1,$2,$3,$4,$4) ON CONFLICT DO NOTHING").bind(p.workspace_id()).bind(project).bind(id).bind(user.id).execute(&mut *tx).await?;
     }
     tx.commit().await?;
@@ -386,10 +428,7 @@ async fn add_members(
     .bind(user.id)
     .fetch_one(&st.db)
     .await?;
-    for member in requested {
-        let Some(id) = uuid_of(member, "member_id") else {
-            continue;
-        };
+    for &(id, _) in &parsed {
         let Ok(email) = sqlx::query_scalar::<_, String>("SELECT u.email FROM users u WHERE u.id = $1")
             .bind(id)
             .fetch_one(&st.db)
@@ -1798,4 +1837,38 @@ async fn workspace_labels(State(st): State<AppState>, user: CurrentUser, Path(sl
         &st.db,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_member_additions_validates_roles_and_duplicates() {
+        let u1 = Uuid::new_v4();
+        let u2 = Uuid::new_v4();
+
+        let ok = parse_member_additions(&[
+            json!({"member_id": u1.to_string(), "role": 15}),
+            json!({"member_id": u2.to_string()}),
+        ])
+        .unwrap();
+        assert_eq!(ok, vec![(u1, 15), (u2, 5)]);
+
+        for bad_role in [json!("20"), json!(20.0), json!(true), json!(null), json!(7)] {
+            assert!(
+                parse_member_additions(&[json!({"member_id": u1.to_string(), "role": bad_role})]).is_err()
+            );
+        }
+
+        assert!(parse_member_additions(&[json!("not-an-object")]).is_err());
+        assert!(parse_member_additions(&[json!({"member_id": "bad-uuid", "role": 5})]).is_err());
+        assert!(
+            parse_member_additions(&[
+                json!({"member_id": u1.to_string(), "role": 20}),
+                json!({"member_id": u1.to_string(), "role": 5}),
+            ])
+            .is_err()
+        );
+    }
 }

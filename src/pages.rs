@@ -345,6 +345,23 @@ async fn set_locked(
 ) -> ApiResult<StatusCode> {
     let ctx = require_project(&st.db, &user, &slug, project).await?;
     ctx.require(&[ADMIN, MEMBER])?;
+    let owner: Option<Uuid> =
+        sqlx::query_scalar(&format!("SELECT p.owned_by_id FROM pages p WHERE {SCOPE} AND p.id=$5"))
+            .bind(ctx.workspace_id())
+            .bind(project)
+            .bind(user.id)
+            .bind(ctx.restricted_guest())
+            .bind(id)
+            .fetch_optional(&st.db)
+            .await?;
+    let owner = owner.ok_or_else(ApiError::not_found)?;
+    if owner != user.id && !ctx.is_admin() && !ctx.ws.is_admin() {
+        return Err(ApiError::bad(if locked {
+            "Only the owner or admin can lock the page"
+        } else {
+            "Only the owner or admin can unlock the page"
+        }));
+    }
     let r = sqlx::query(&format!(
         "UPDATE pages p SET is_locked=$6, updated_at=now(), updated_by_id=$3 WHERE {SCOPE} AND p.id=$5"
     ))
