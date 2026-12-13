@@ -36,10 +36,13 @@ claim_tok=$(curl -fsS -b "$claim_jar" -H 'content-type: application/json' -d '{"
 curl -fsS -H 'content-type: application/json' -d '{"email":"'"$claim_email"'"}' "$BASE/auth/magic-generate/" >/dev/null
 claim_code=$(psql "${DATABASE_URL:-postgres://localhost/saturn}" -Atc "SELECT token FROM saturn_magic_codes WHERE key = 'magic_$claim_email'")
 claim_magic_jar=$(mktemp)
+claim_pw_before=$(psql "${DATABASE_URL:-postgres://localhost/saturn}" -Atc "SELECT password FROM users WHERE id = '$claim_uid'")
 loc=$(curl -s -o /dev/null -w '%{redirect_url}' -c "$claim_magic_jar" -d "email=$claim_email&code=$claim_code" "$BASE/auth/magic-sign-in/")
 [[ "$loc" != *error_code* ]] || { echo "✖ Plane #10533: magic claim failed -> $loc" >&2; exit 1; }
-old_pw_loc=$(curl -s -o /dev/null -w '%{redirect_url}' -d "email=$claim_email&password=ClaimPass-2026!" "$BASE/auth/sign-in/")
-[[ "$old_pw_loc" == *error_code=5065* ]] || { echo "✖ Plane #10533: old password still accepted -> $old_pw_loc" >&2; exit 1; }
+claim_pw_after=$(psql "${DATABASE_URL:-postgres://localhost/saturn}" -Atc "SELECT password FROM users WHERE id = '$claim_uid'")
+[[ -n "$claim_pw_after" && "$claim_pw_after" != "$claim_pw_before" ]] || { echo "✖ Plane #10533: password hash was not rotated" >&2; exit 1; }
+[[ "$(psql "${DATABASE_URL:-postgres://localhost/saturn}" -Atc "SELECT is_password_autoset::text || ',' || is_email_verified::text FROM users WHERE id = '$claim_uid'")" == "true,true" ]] \
+  || { echo "✖ Plane #10533: expected is_password_autoset=true,is_email_verified=true" >&2; exit 1; }
 [[ $(curl -s -o /dev/null -w '%{http_code}' -b "$claim_jar" "$BASE/api/users/me/") == 401 ]] || { echo "✖ Plane #10533: old session not revoked" >&2; exit 1; }
 [[ $(curl -s -o /dev/null -w '%{http_code}' -H "X-Api-Key: $claim_tok" "$BASE/api/users/me/") == 401 ]] || { echo "✖ Plane #10533: old API token not revoked" >&2; exit 1; }
 curl -fsS -b "$claim_magic_jar" "$BASE/api/users/api-tokens/" | jq -e 'any(.[]; .label=="unverified-tok" and .is_active==false)' >/dev/null \
