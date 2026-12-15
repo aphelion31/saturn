@@ -732,7 +732,8 @@ const INVITE_JSON: &str = "jsonb_build_object('id', i.id, 'email', i.email, 'rol
     'workspace', jsonb_build_object('id', w.id, 'name', w.name, 'slug', w.slug, 'logo', w.logo,
         'owner', w.owner_id, 'logo_url', NULLIF(w.logo, '')))";
 
-const INVITE_ADMIN_JSON: &str = "jsonb_build_object('id', i.id, 'email', i.email, 'role', i.role, 'accepted', i.accepted,
+const INVITE_ADMIN_JSON: &str =
+    "jsonb_build_object('id', i.id, 'email', i.email, 'role', i.role, 'accepted', i.accepted,
     'responded_at', i.responded_at, 'message', i.message, 'created_at', i.created_at, 'updated_at', i.updated_at,
     'created_by', i.created_by_id, 'updated_by', i.updated_by_id, 'deleted_at', i.deleted_at,
     'token', i.token,
@@ -940,10 +941,7 @@ async fn invite_update(
     let Some(obj) = b.as_object().filter(|o| o.len() == 1 && o.contains_key("role")) else {
         return Err(ApiError::bad("Only the role of an invitation can be updated"));
     };
-    let Some(role) = obj["role"]
-        .as_i64()
-        .filter(|r| matches!(*r, 5 | 15 | 20))
-    else {
+    let Some(role) = obj["role"].as_i64().filter(|r| matches!(*r, 5 | 15 | 20)) else {
         return Err(ApiError::bad("You cannot invite a user with higher role"));
     };
     let current_role: i16 = sqlx::query_scalar(

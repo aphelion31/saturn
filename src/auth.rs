@@ -704,11 +704,12 @@ async fn magic_auth(
     if config_value(&st, "ENABLE_MAGIC_LINK_LOGIN", "0").await != "1" {
         return Ok(fail("MAGIC_LINK_LOGIN_DISABLED"));
     }
-    let row: Option<(Uuid, bool, bool, bool, bool)> =
-        sqlx::query_as("SELECT id, is_active, is_bot, last_logout_time IS NOT NULL, is_email_verified FROM users WHERE email=$1")
-            .bind(&email)
-            .fetch_optional(&st.db)
-            .await?;
+    let row: Option<(Uuid, bool, bool, bool, bool)> = sqlx::query_as(
+        "SELECT id, is_active, is_bot, last_logout_time IS NOT NULL, is_email_verified FROM users WHERE email=$1",
+    )
+    .bind(&email)
+    .fetch_optional(&st.db)
+    .await?;
     if signup && row.is_some() {
         return Ok(fail("USER_ALREADY_EXIST"));
     }

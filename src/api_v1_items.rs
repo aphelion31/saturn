@@ -230,9 +230,7 @@ async fn relation_create(
     let mut tx = st.db.begin().await?;
     let mut out = Vec::new();
     let vis = crate::workitems::visible_issue_sql("i", "$3");
-    let valid_sql = format!(
-        "SELECT i.id FROM issues i WHERE i.id = $1 AND i.workspace_id = $2 AND {ACTIVE} AND {vis}"
-    );
+    let valid_sql = format!("SELECT i.id FROM issues i WHERE i.id = $1 AND i.workspace_id = $2 AND {ACTIVE} AND {vis}");
     for id in ids {
         // Plane drops ids outside the workspace or hidden from the caller silently.
         let other: Option<Uuid> = sqlx::query_scalar(&valid_sql)

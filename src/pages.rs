@@ -186,6 +186,9 @@ async fn create(
     let Json(v) = fetch(&st, &user, &slug, project, id).await?;
     Ok((StatusCode::CREATED, Json(v)))
 }
+/// Page fields read before lock, unlock or parent changes: (is_locked, owner, access, description_html, parent).
+type PageLockRow = (bool, Uuid, i16, Option<String>, Option<Uuid>);
+
 async fn update(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -194,7 +197,7 @@ async fn update(
 ) -> ApiResult {
     let ctx = require_project(&st.db, &user, &slug, project).await?;
     ctx.require(&[ADMIN, MEMBER])?;
-    let row: Option<(bool, Uuid, i16, Option<String>, Option<Uuid>)> = sqlx::query_as(&format!(
+    let row: Option<PageLockRow> = sqlx::query_as(&format!(
         "SELECT p.is_locked,p.owned_by_id,p.access,p.description_html,p.parent_id FROM pages p WHERE {SCOPE} AND p.id=$5"
     ))
     .bind(ctx.workspace_id())
@@ -581,6 +584,19 @@ async fn duplicate(
 /// Active collaborative page rooms, synchronized across multiple Saturn processes via PostgreSQL LISTEN/NOTIFY.
 const ROOM_SYNC_CHANNEL: &str = "saturn_live_room";
 const ROOM_NOTIFY_MAX_BYTES: usize = 7500;
+/// Largest frame any collaboration socket may send (Plane `WS_MAX_PAYLOAD_BYTES`).
+const LIVE_MAX_MESSAGE_BYTES: usize = 10 * 1024 * 1024;
+/// SECU-309: largest frame a socket may send before its handshake authenticates it (Plane
+/// `UNAUTHENTICATED_MAX_BYTES`).
+const UNAUTHENTICATED_MAX_BYTES: usize = 1024 * 1024;
+/// SECU-309: how long a socket may stay open without completing its handshake (Plane
+/// `UNAUTHENTICATED_TIMEOUT_MS`).
+const UNAUTHENTICATED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether a frame received before the socket has authenticated is within the pre-auth size limit.
+fn unauthenticated_frame_allowed(len: usize) -> bool {
+    len <= UNAUTHENTICATED_MAX_BYTES
+}
 type Rooms = std::collections::HashMap<Uuid, std::sync::Arc<tokio::sync::Mutex<Room>>>;
 struct Room {
     state: Vec<u8>,
@@ -881,7 +897,7 @@ async fn collaboration(
         return Err(ApiError::bad("Unsupported document type"));
     }
     Ok(ws
-        .max_message_size(10 * 1024 * 1024)
+        .max_message_size(LIVE_MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| live_socket(socket, st, user, q)))
 }
 
@@ -1064,8 +1080,10 @@ async fn persist_live(
 async fn live_socket(mut socket: axum::extract::ws::WebSocket, st: AppState, user: CurrentUser, q: LiveQuery) {
     use axum::extract::ws::Message;
     use yrs::{Doc, ReadTxn, StateVector, Transact, Update, updates::decoder::Decode};
-    let first = match socket.recv().await {
-        Some(Ok(Message::Binary(b))) => b,
+    // SECU-309: the handshake frame is the only thing an unauthenticated socket may send. Bound its size and
+    // how long the socket may stay silent before it, so an idle or oversized upgrade cannot hold a connection.
+    let first = match tokio::time::timeout(UNAUTHENTICATED_TIMEOUT, socket.recv()).await {
+        Ok(Some(Ok(Message::Binary(b)))) if unauthenticated_frame_allowed(b.len()) => b,
         _ => return,
     };
     let mut pos = 0;
@@ -1308,6 +1326,14 @@ mod tests {
 
         let oversized = vec![b'x'; ROOM_NOTIFY_MAX_BYTES];
         assert!(encode_room_sync(page, "sync", &oversized).is_none());
+    }
+
+    #[test]
+    fn unauthenticated_frames_are_capped_below_the_socket_limit() {
+        assert!(unauthenticated_frame_allowed(UNAUTHENTICATED_MAX_BYTES));
+        assert!(!unauthenticated_frame_allowed(UNAUTHENTICATED_MAX_BYTES + 1));
+        const _: () = assert!(UNAUTHENTICATED_MAX_BYTES < LIVE_MAX_MESSAGE_BYTES);
+        assert_eq!(UNAUTHENTICATED_TIMEOUT.as_secs(), 10);
     }
 
     #[test]

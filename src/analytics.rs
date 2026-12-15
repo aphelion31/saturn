@@ -74,12 +74,7 @@ struct Period {
     end: NaiveDate,
 }
 
-fn period_for(
-    today: NaiveDate,
-    date_filter: &str,
-    start_date: Option<&str>,
-    end_date: Option<&str>,
-) -> Option<Period> {
+fn period_for(today: NaiveDate, date_filter: &str, start_date: Option<&str>, end_date: Option<&str>) -> Option<Period> {
     let d = |n: u64| today - chrono::Days::new(n);
     match date_filter {
         "yesterday" => Some(Period { start: d(1), end: d(1) }),

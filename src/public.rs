@@ -1406,10 +1406,7 @@ async fn intake_issues_list(
         return Err(ApiError::bad("Intake is not enabled for this Project Board"));
     }
     if b.intake_id != Some(intake_id) {
-        return Err(ApiError(
-            StatusCode::NOT_FOUND,
-            json!({"error": "Intake not found"}),
-        ));
+        return Err(ApiError(StatusCode::NOT_FOUND, json!({"error": "Intake not found"})));
     }
 
     let rows: Value = sqlx::query_scalar(
@@ -2060,12 +2057,7 @@ async fn public_intake_issue_retrieve(
     .fetch_optional(&st.db)
     .await?;
 
-    let (val,) = out.ok_or_else(|| {
-        ApiError(
-            StatusCode::NOT_FOUND,
-            json!({"error": "Intake issue not found"}),
-        )
-    })?;
+    let (val,) = out.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, json!({"error": "Intake issue not found"})))?;
     Ok(Json(val))
 }
 

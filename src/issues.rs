@@ -1354,9 +1354,8 @@ async fn relation_create(
     let mut tx = st.db.begin().await?;
     let mut rows = Vec::new();
     let vis = workitems::visible_issue_sql("i", "$3");
-    let valid_sql = format!(
-        "SELECT EXISTS(SELECT 1 FROM issues i WHERE i.id=$1 AND i.workspace_id=$2 AND {ACTIVE} AND {vis})"
-    );
+    let valid_sql =
+        format!("SELECT EXISTS(SELECT 1 FROM issues i WHERE i.id=$1 AND i.workspace_id=$2 AND {ACTIVE} AND {vis})");
     for id in ids {
         if id == iid {
             return Err(ApiError::bad("Cannot relate an issue to itself"));
@@ -2399,7 +2398,13 @@ pub(crate) async fn update(
         user.id,
         crate::webhook_out::changes(&webhook_before, &webhook_body),
     );
-    detail(State(st), user, Path((slug, project_id, issue_id)), Query(HashMap::new())).await
+    detail(
+        State(st),
+        user,
+        Path((slug, project_id, issue_id)),
+        Query(HashMap::new()),
+    )
+    .await
 }
 
 pub(crate) async fn detach_sub_issues_not_created_by(
