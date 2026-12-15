@@ -387,10 +387,14 @@ async fn update(
         None => None,
         Some(v) => {
             let Some(n) = v.as_f64().filter(|n| n.is_finite()) else {
-                return Err(ApiError::bad_body(json!({"sort_order": ["A valid number is required."]})));
+                return Err(ApiError::bad_body(
+                    json!({"sort_order": ["A valid number is required."]}),
+                ));
             };
             if n.abs() > 1e9 {
-                return Err(ApiError::bad_body(json!({"sort_order": ["sort_order is out of range."]})));
+                return Err(ApiError::bad_body(
+                    json!({"sort_order": ["sort_order is out of range."]}),
+                ));
             }
             Some(n)
         }

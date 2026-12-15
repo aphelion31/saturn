@@ -250,22 +250,21 @@ pub fn emit_with_changes(
                     let delivery = Uuid::new_v4().to_string();
                     let sig = signature(&secret, body.as_bytes());
                     let headers = json!({"Content-Type":"application/json","User-Agent":"Autopilot","X-Plane-Delivery":delivery,"X-Plane-Event":event,"X-Plane-Signature":sig}).to_string();
-                    let (failed, rejected, status, response_headers, response_body) =
-                        match run_with_limit(
-                            WEBHOOK_TIME_LIMIT,
-                            deliver_attempt(&url, &delivery, &event, &sig, &body),
-                        )
-                        .await
-                        {
-                            Ok(res) => res,
-                            Err(()) => (
-                                true,
-                                false,
-                                "500".to_string(),
-                                String::new(),
-                                "webhook delivery timed out".to_string(),
-                            ),
-                        };
+                    let (failed, rejected, status, response_headers, response_body) = match run_with_limit(
+                        WEBHOOK_TIME_LIMIT,
+                        deliver_attempt(&url, &delivery, &event, &sig, &body),
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(()) => (
+                            true,
+                            false,
+                            "500".to_string(),
+                            String::new(),
+                            "webhook delivery timed out".to_string(),
+                        ),
+                    };
                     if let Err(e) = sqlx::query("INSERT INTO webhook_logs (id, workspace_id, webhook, event_type, request_method, request_headers, request_body, response_status, response_headers, response_body, retry_count) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)")
                     .bind(Uuid::new_v4()).bind(workspace_id).bind(id).bind(&event).bind(&action).bind(&headers).bind(&body).bind(status).bind(response_headers).bind(response_body).bind(retry).execute(&st.db).await { tracing::warn!(error=%e, "webhook log failed"); }
                     if !failed || rejected {

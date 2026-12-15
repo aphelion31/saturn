@@ -1856,9 +1856,7 @@ mod tests {
         assert_eq!(ok, vec![(u1, 15), (u2, 5)]);
 
         for bad_role in [json!("20"), json!(20.0), json!(true), json!(null), json!(7)] {
-            assert!(
-                parse_member_additions(&[json!({"member_id": u1.to_string(), "role": bad_role})]).is_err()
-            );
+            assert!(parse_member_additions(&[json!({"member_id": u1.to_string(), "role": bad_role})]).is_err());
         }
 
         assert!(parse_member_additions(&[json!("not-an-object")]).is_err());

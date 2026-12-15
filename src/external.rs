@@ -1419,7 +1419,13 @@ mod tests {
                 {"issue_module__module_id": "mod-2", "issue_module__module__name": "Module Beta"}
             ]
         });
-        let csv = build_analytics_export_csv("state_id", "issue_count", Some("issue_module__module_id"), &dist, &extras);
+        let csv = build_analytics_export_csv(
+            "state_id",
+            "issue_count",
+            Some("issue_module__module_id"),
+            &dist,
+            &extras,
+        );
         let first_line = csv.lines().next().unwrap();
         assert_eq!(first_line, r#""State","Work Item Count","Module Alpha","Module Beta""#);
         assert!(csv.contains(r#""Todo","3","2","1""#), "{csv}");
