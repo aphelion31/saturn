@@ -186,6 +186,9 @@ async fn create(
     let Json(v) = fetch(&st, &user, &slug, project, id).await?;
     Ok((StatusCode::CREATED, Json(v)))
 }
+/// Page fields read before lock, unlock or parent changes: (is_locked, owner, access, description_html, parent).
+type PageLockRow = (bool, Uuid, i16, Option<String>, Option<Uuid>);
+
 async fn update(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -194,7 +197,7 @@ async fn update(
 ) -> ApiResult {
     let ctx = require_project(&st.db, &user, &slug, project).await?;
     ctx.require(&[ADMIN, MEMBER])?;
-    let row: Option<(bool, Uuid, i16, Option<String>, Option<Uuid>)> = sqlx::query_as(&format!(
+    let row: Option<PageLockRow> = sqlx::query_as(&format!(
         "SELECT p.is_locked,p.owned_by_id,p.access,p.description_html,p.parent_id FROM pages p WHERE {SCOPE} AND p.id=$5"
     ))
     .bind(ctx.workspace_id())
@@ -1329,7 +1332,7 @@ mod tests {
     fn unauthenticated_frames_are_capped_below_the_socket_limit() {
         assert!(unauthenticated_frame_allowed(UNAUTHENTICATED_MAX_BYTES));
         assert!(!unauthenticated_frame_allowed(UNAUTHENTICATED_MAX_BYTES + 1));
-        assert!(UNAUTHENTICATED_MAX_BYTES < LIVE_MAX_MESSAGE_BYTES);
+        const _: () = assert!(UNAUTHENTICATED_MAX_BYTES < LIVE_MAX_MESSAGE_BYTES);
         assert_eq!(UNAUTHENTICATED_TIMEOUT.as_secs(), 10);
     }
 
