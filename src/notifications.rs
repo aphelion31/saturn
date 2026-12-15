@@ -1467,9 +1467,7 @@ mod tests {
         let jul = chrono::Utc.with_ymd_and_hms(2026, 7, 15, 12, 0, 0).unwrap();
 
         let by_val = |list: &[Value], tz: &str| -> String {
-            list.iter()
-                .find(|v| v["value"] == tz)
-                .unwrap()["utc_offset"]
+            list.iter().find(|v| v["value"] == tz).unwrap()["utc_offset"]
                 .as_str()
                 .unwrap()
                 .to_string()

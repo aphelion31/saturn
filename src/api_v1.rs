@@ -856,10 +856,14 @@ fn parse_cycle_sort_order(b: &Value) -> Result<Option<f64>, ApiError> {
         None => Ok(None),
         Some(v) => {
             let Some(n) = v.as_f64().filter(|n| n.is_finite()) else {
-                return Err(ApiError::bad_body(json!({"sort_order": ["A valid number is required."]})));
+                return Err(ApiError::bad_body(
+                    json!({"sort_order": ["A valid number is required."]}),
+                ));
             };
             if n.abs() > MAX_CYCLE_SORT_ORDER {
-                return Err(ApiError::bad_body(json!({"sort_order": ["sort_order is out of range."]})));
+                return Err(ApiError::bad_body(
+                    json!({"sort_order": ["sort_order is out of range."]}),
+                ));
             }
             Ok(Some(n))
         }
@@ -1026,8 +1030,7 @@ async fn v1_update_cycle(
         }
     }
 
-    let (has_owned_by, owned_by) =
-        resolve_v1_cycle_owner(&st.db, p.workspace_id(), pid, user.id, &b, false).await?;
+    let (has_owned_by, owned_by) = resolve_v1_cycle_owner(&st.db, p.workspace_id(), pid, user.id, &b, false).await?;
 
     let sql = format!(
         "UPDATE cycles c SET
@@ -3247,8 +3250,14 @@ mod tests {
 
     #[test]
     fn order_allowlists_and_zero_cursor() {
-        assert_eq!(module_order_sql(Some("sort_order")), "m.sort_order ASC NULLS LAST, m.id");
-        assert_eq!(module_order_sql(Some("-sort_order")), "m.sort_order DESC NULLS LAST, m.id");
+        assert_eq!(
+            module_order_sql(Some("sort_order")),
+            "m.sort_order ASC NULLS LAST, m.id"
+        );
+        assert_eq!(
+            module_order_sql(Some("-sort_order")),
+            "m.sort_order DESC NULLS LAST, m.id"
+        );
         assert_eq!(module_order_sql(Some("; drop table x")), "m.created_at DESC, m.id");
         assert_eq!(project_lite_order_sql(Some("name")), "p.name ASC, p.id");
         assert_eq!(project_lite_order_sql(Some("sort_order")), "p.created_at DESC, p.id");
@@ -3261,7 +3270,10 @@ mod tests {
     fn cycle_sort_order_bounds() {
         assert_eq!(parse_cycle_sort_order(&json!({})).unwrap(), None);
         assert_eq!(parse_cycle_sort_order(&json!({"sort_order": 5})).unwrap(), Some(5.0));
-        assert_eq!(parse_cycle_sort_order(&json!({"sort_order": -1e9})).unwrap(), Some(-1e9));
+        assert_eq!(
+            parse_cycle_sort_order(&json!({"sort_order": -1e9})).unwrap(),
+            Some(-1e9)
+        );
         assert_eq!(parse_cycle_sort_order(&json!({"sort_order": 1e9})).unwrap(), Some(1e9));
         for bad in [
             json!({"sort_order": -1e30}),
