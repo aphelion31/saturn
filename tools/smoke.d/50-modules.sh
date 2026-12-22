@@ -58,7 +58,8 @@ call POST "$M/" '{"name":"GuestScopeMod","status":"planned"}'
 GS_MOD=$(field '.id')
 call POST "/api/workspaces/$SLUG/projects/$PROJECT/issues/" '{"name":"AdminOnlyModIssue"}'
 GS_MI1=$(field '.id')
-GS_MI2=$(curl -fsS -H "X-Api-Key: $MOD_GST_TOK" -H 'content-type: application/json' -d '{"name":"GuestOwnModIssue"}' "$BASE/api/workspaces/$SLUG/projects/$PROJECT/issues/" | jq -r '.id')
+GS_MI2=$(curl -fsS -b "$jar" -H 'content-type: application/json' -d '{"name":"GuestOwnModIssue"}' "$BASE/api/workspaces/$SLUG/projects/$PROJECT/issues/" | jq -r '.id')
+psql "$DB_MOD" -X -q -c "UPDATE issues SET created_by_id = '$MOD_GST_UID' WHERE id = '$GS_MI2'"
 call POST "$M/$GS_MOD/issues/" '{"issues":["'"$GS_MI1"'","'"$GS_MI2"'"]}'
 gst_mod=$(curl -fsS -H "X-Api-Key: $MOD_GST_TOK" "$BASE$M/$GS_MOD/")
 jq -e '.total_issues == 1' <<<"$gst_mod" >/dev/null \
