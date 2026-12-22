@@ -18,7 +18,7 @@ import type {
   TGroupedIssues,
 } from "@plane/types";
 // ui
-import { Avatar } from "@makeplane/propel/components/avatar";
+import { Avatar } from "@plane/blocks/avatar";
 // components
 // constants
 // stores

@@ -8,7 +8,7 @@ import { Command } from "cmdk";
 import { observer } from "mobx-react";
 // plane imports
 
-import { Avatar } from "@makeplane/propel/components/avatar";
+import { Avatar } from "@plane/blocks/avatar";
 import { getFileURL } from "@plane/utils";
 // hooks
 import { useMember } from "@/hooks/store/use-member";

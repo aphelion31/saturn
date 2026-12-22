@@ -5,7 +5,7 @@
  */
 
 import { useMemo } from "react";
-import { Avatar } from "@makeplane/propel/components/avatar";
+import { Avatar } from "../avatar";
 import { AvatarGroup } from "@makeplane/propel/components/avatar-group";
 import type { AvatarGroupSize } from "@makeplane/propel/components/avatar-group";
 import { Badge } from "@makeplane/propel/components/badge";

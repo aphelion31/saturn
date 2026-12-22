@@ -12,7 +12,7 @@ import { useOutsideClickDetector } from "@plane/hooks";
 import { useTranslation } from "@plane/i18n";
 import { Logo } from "@plane/blocks/emoji-icon-picker";
 import { Collapsible } from "@makeplane/propel/components/collapsible";
-import { Avatar } from "@makeplane/propel/components/avatar";
+import { Avatar } from "@plane/blocks/avatar";
 import { Badge } from "@makeplane/propel/components/badge";
 import { IconButton } from "@makeplane/propel/components/icon-button";
 import { Icon } from "@makeplane/propel/components/icon";
@@ -125,6 +125,7 @@ export const ProfileSidebar = observer(function ProfileSidebar(props: TProfileSi
               <div className="absolute -bottom-7 left-5 flex">
                 <Avatar
                   size="2xl"
+                  name={userData?.display_name}
                   src={getFileURL(userData?.avatar_url ?? "")}
                   alt={[userData?.first_name, userData?.last_name].filter(Boolean).join(" ") || userData?.display_name}
                 />

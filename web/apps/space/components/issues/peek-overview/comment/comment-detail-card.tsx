@@ -9,7 +9,7 @@ import { observer } from "mobx-react";
 import { Controller, useForm } from "react-hook-form";
 import { CloseOutline, MoreVerticalOutline, TickOutline } from "@makeplane/propel/icons";
 // plane imports
-import { Avatar } from "@makeplane/propel/components/avatar";
+import { Avatar } from "@plane/blocks/avatar";
 import { Icon } from "@makeplane/propel/components/icon";
 import { IconButton } from "@makeplane/propel/components/icon-button";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@makeplane/propel/components/menu";
@@ -83,6 +83,7 @@ export const CommentCard = observer(function CommentCard(props: Props) {
         <Avatar
           size="2xs"
           src={comment.actor_detail.avatar_url ? getFileURL(comment.actor_detail.avatar_url) : undefined}
+          name={comment.actor_detail.is_bot ? "" : displayName}
           alt={displayName}
           fallback={displayName?.charAt(0)?.toUpperCase()}
         />

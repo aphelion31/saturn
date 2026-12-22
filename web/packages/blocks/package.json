@@ -10,6 +10,7 @@
   ],
   "exports": {
     "./activity": "./dist/activity/index.js",
+    "./avatar": "./dist/avatar/index.js",
     "./auth": "./dist/auth/index.js",
     "./breadcrumb": "./dist/breadcrumb/index.js",
     "./card": "./dist/card/index.js",
@@ -70,6 +71,7 @@
     "clsx": "catalog:",
     "date-fns": "catalog:",
     "frimousse": "catalog:",
+    "inkfolk": "1.1.0",
     "lodash-es": "catalog:",
     "lucide-react": "catalog:",
     "react": "catalog:",

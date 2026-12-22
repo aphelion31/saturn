@@ -6,7 +6,7 @@
 
 import { observer } from "mobx-react";
 // plane ui
-import { Avatar } from "@makeplane/propel/components/avatar";
+import { Avatar } from "@plane/blocks/avatar";
 // helpers
 import { getFileURL } from "@plane/utils";
 // types

@@ -11,7 +11,7 @@ import { MembersOutline, LeadOutline, WorkItemsOutline } from "@makeplane/propel
 // plane types
 import { EEstimateSystem } from "@plane/constants";
 import { useTranslation } from "@plane/i18n";
-import { Avatar } from "@makeplane/propel/components/avatar";
+import { Avatar } from "@plane/blocks/avatar";
 import { AvatarGroup } from "@makeplane/propel/components/avatar-group";
 import { TextArea } from "@makeplane/propel/components/text-area";
 import type { ICycle } from "@plane/types";

@@ -195,6 +195,7 @@
         "clsx": "catalog:",
         "date-fns": "catalog:",
         "frimousse": "catalog:",
+        "inkfolk": "1.1.0",
         "lodash-es": "catalog:",
         "lucide-react": "catalog:",
         "react": "catalog:",
@@ -1737,6 +1738,8 @@
     "inherits": ["inherits@2.0.4", "", {}, "sha512-k/vGaX4/Yla3WzyMCvTQOXYeIHvqOKtnqBduzTHpzpQZzAskKMhZ2K+EnBiSM9zGSoIFeMpXKxa4dYeZIQqewQ=="],
 
     "ini": ["ini@1.3.8", "", {}, "sha512-JV/yugV2uzW5iMRSiZAyDtQd+nxtUnjeLt0acNdw98kKLrvuRVyB80tsREOE7yvGVgalhZ6RNXCmEHkUKBKxew=="],
+
+    "inkfolk": ["inkfolk@1.1.0", "", { "peerDependencies": { "react": ">=18" }, "optionalPeers": ["react"] }, "sha512-wddQyDsXWTsu4cAQB2uob/XN/GafBE39wKrRqkW7VQ6tWRG/q9nKfBnn+5QhqPikMeKfCFsXlALzhcZiiUuCTg=="],
 
     "inline-style-parser": ["inline-style-parser@0.2.9", "", {}, "sha512-IttN8BqKLxzUrnTqHI+/hwAJQItBAUjdoHERCDv+oOuX48VP6bzW8+QjOXSfoevzq3YrYAwX1uLHp8TqO9yIeg=="],
 

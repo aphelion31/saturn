@@ -6,7 +6,7 @@
 
 import { observer } from "mobx-react";
 // plane imports
-import { Avatar } from "@makeplane/propel/components/avatar";
+import { Avatar } from "@plane/blocks/avatar";
 import { MenuItem } from "@makeplane/propel/components/menu";
 import { useTranslation } from "@plane/i18n";
 import type { TDescriptionVersion } from "@plane/types";
@@ -32,6 +32,7 @@ export const DescriptionVersionsDropdownItem = observer(function DescriptionVers
     <MenuItem
       icon={
         <Avatar
+          name={versionCreator?.display_name ?? ""}
           alt={versionCreator?.display_name ?? t("common.deactivated_user")}
           fallback={(versionCreator?.display_name ?? t("common.deactivated_user"))?.[0]?.toUpperCase()}
           size="2xs"
