@@ -26,7 +26,7 @@ import {
   WorkItemsOutline,
 } from "@makeplane/propel/icons";
 // plane types
-import { Avatar } from "@makeplane/propel/components/avatar";
+import { Avatar } from "@plane/blocks/avatar";
 import { EIconSize, ISSUE_PRIORITIES, STATE_GROUPS } from "@plane/constants";
 import { Logo } from "@plane/blocks/emoji-icon-picker";
 import type { ISvgIcons } from "@plane/blocks/icons";

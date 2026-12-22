@@ -11,6 +11,7 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { CloseOutline, MembersOutline, ProjectsOutline, TickOutline } from "@makeplane/propel/icons";
 // plane ui
+import { Avatar } from "@plane/blocks/avatar";
 import { EUserPermissions, EUserPermissionsLevel } from "@plane/constants";
 import { useLocalStorage } from "@plane/hooks";
 import { useTranslation } from "@plane/i18n";
@@ -92,24 +93,16 @@ export const NoProjectsEmptyState = observer(function NoProjectsEmptyState() {
       id: "personalize-account",
       title: "home.empty.personalize_account.title",
       description: "home.empty.personalize_account.description",
-      icon:
-        currentUser?.avatar_url && currentUser?.avatar_url.trim() !== "" ? (
-          <Link href={`/${workspaceSlug}/profile/${currentUser?.id}`}>
-            <span className="relative flex size-4 items-center justify-center rounded-full p-4 text-on-color capitalize">
-              <img
-                src={getFileURL(currentUser?.avatar_url)}
-                className="absolute top-0 left-0 h-full w-full rounded-full object-cover"
-                alt={currentUser?.display_name || currentUser?.email}
-              />
-            </span>
-          </Link>
-        ) : (
-          <Link href={`/${workspaceSlug}/profile/${currentUser?.id}`}>
-            <span className="relative flex size-4 items-center justify-center rounded-full bg-[#028375] p-4 text-body-xs-regular text-on-color capitalize">
-              {(currentUser?.email ?? currentUser?.display_name ?? "?")[0]}
-            </span>
-          </Link>
-        ),
+      icon: (
+        <Link href={`/${workspaceSlug}/profile/${currentUser?.id}`}>
+          <Avatar
+            size="lg"
+            name={currentUser?.display_name || currentUser?.email}
+            alt={currentUser?.display_name || currentUser?.email}
+            src={getFileURL(currentUser?.avatar_url ?? "")}
+          />
+        </Link>
+      ),
       flag: "visited_profile",
       cta: {
         text: "home.empty.personalize_account.cta",

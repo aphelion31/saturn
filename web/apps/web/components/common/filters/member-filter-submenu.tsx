@@ -8,7 +8,7 @@ import { useMemo, useState } from "react";
 import { sortBy } from "lodash-es";
 import { observer } from "mobx-react";
 // plane imports
-import { Avatar } from "@makeplane/propel/components/avatar";
+import { Avatar } from "@plane/blocks/avatar";
 import { useTranslation } from "@plane/i18n";
 import { getFileURL } from "@plane/utils";
 // hooks

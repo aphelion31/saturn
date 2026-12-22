@@ -5,7 +5,7 @@
  */
 
 import { ArrowDownOutline, CloseOutline, TopArrowOutline } from "@makeplane/propel/icons";
-import { Avatar } from "@makeplane/propel/components/avatar";
+import { Avatar } from "../avatar";
 import {
   Dialog,
   DialogClose,

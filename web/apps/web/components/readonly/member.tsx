@@ -8,7 +8,8 @@ import { observer } from "mobx-react";
 import type { IconGlyph } from "@makeplane/propel/components/icon";
 // plane imports
 import { useTranslation } from "@plane/i18n";
-import { cn } from "@plane/utils";
+import { Avatar } from "@plane/blocks/avatar";
+import { cn, getFileURL } from "@plane/utils";
 // components
 import { ButtonAvatars } from "@/components/dropdowns/member/avatar";
 // hooks
@@ -56,11 +57,12 @@ export const ReadonlyMember = observer(function ReadonlyMember(props: TReadonlyM
     <div className={cn("flex items-center gap-1 text-body-xs-regular", className)}>
       {!hideIcon && Icon && <Icon className="size-4 flex-shrink-0" />}
       <div className="flex items-center gap-2">
-        <div className="flex size-4 items-center justify-center rounded-full bg-layer-1">
-          <span className="text-body-xs-medium">
-            {member?.display_name?.charAt(0) ?? member?.email?.charAt(0) ?? "?"}
-          </span>
-        </div>
+        <Avatar
+          size="2xs"
+          name={member?.display_name || member?.email}
+          src={getFileURL(member?.avatar_url ?? "")}
+          fallback={member?.display_name?.charAt(0) ?? member?.email?.charAt(0) ?? "?"}
+        />
         <span className="flex-grow truncate">{member?.display_name ?? member?.email}</span>
       </div>
     </div>

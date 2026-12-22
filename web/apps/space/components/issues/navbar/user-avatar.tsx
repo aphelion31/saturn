@@ -10,7 +10,7 @@ import { Link } from "react-router";
 import { usePathname, useSearchParams } from "next/navigation";
 // plane imports
 import { API_BASE_URL } from "@plane/constants";
-import { Avatar } from "@makeplane/propel/components/avatar";
+import { Avatar } from "@plane/blocks/avatar";
 import { Button } from "@makeplane/propel/components/button";
 import { Icon } from "@makeplane/propel/components/icon";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@makeplane/propel/components/menu";

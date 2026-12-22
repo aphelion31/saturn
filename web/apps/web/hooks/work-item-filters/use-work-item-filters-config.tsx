@@ -20,7 +20,7 @@ import {
   UserOutline,
 } from "@makeplane/propel/icons";
 // plane imports
-import { Avatar } from "@makeplane/propel/components/avatar";
+import { Avatar } from "@plane/blocks/avatar";
 import { Logo } from "@plane/blocks/emoji-icon-picker";
 import { CycleGroupIcon, PriorityIcon, StateGroupIcon } from "@plane/blocks/icons";
 import { useTranslation } from "@plane/i18n";

@@ -17,7 +17,7 @@ import {
   MenuSeparator,
   MenuTrigger,
 } from "@makeplane/propel/components/menu";
-import { Avatar } from "@makeplane/propel/components/avatar";
+import { Avatar } from "@plane/blocks/avatar";
 import { IconButton } from "@makeplane/propel/elements/icon-button";
 import { LogOutOutline, PaletteOutline, UserCogOutline } from "@makeplane/propel/icons";
 // plane internal packages
@@ -112,6 +112,7 @@ export const AdminSidebarDropdown = observer(function AdminSidebarDropdown() {
                 render={
                   <IconButton variant="ghost" size="lg" type="button" aria-label="Account menu">
                     <Avatar
+                      name={currentUser.display_name || currentUser.email}
                       alt={currentUser.display_name ?? "Admin user"}
                       fallback={currentUser.display_name?.[0]?.toUpperCase()}
                       src={getFileURL(currentUser.avatar_url)}

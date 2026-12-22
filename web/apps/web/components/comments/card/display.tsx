@@ -9,7 +9,7 @@ import { useCallback, useEffect, useState } from "react";
 import { observer } from "mobx-react";
 import { usePathname } from "next/navigation";
 // plane imports
-import { Avatar } from "@makeplane/propel/components/avatar";
+import { Avatar } from "@plane/blocks/avatar";
 import { ActivityCommentCard, ActivityCommentHeader, ActivityTimelineTimestamp } from "@plane/blocks/activity";
 import type { EditorRefApi } from "@plane/editor";
 import { useHashScroll } from "@plane/hooks";
@@ -119,7 +119,13 @@ export const CommentCardDisplay = observer(function CommentCardDisplay(props: TC
       showConnector={showConnector}
       highlighted={isHighlighted}
       avatar={
-        <Avatar alt={displayName} fallback={displayName?.[0]?.toUpperCase()} size="2xs" src={getFileURL(avatarUrl)} />
+        <Avatar
+          name={comment?.actor_detail?.is_bot ? "" : displayName}
+          alt={displayName}
+          fallback={displayName?.[0]?.toUpperCase()}
+          size="2xs"
+          src={getFileURL(avatarUrl)}
+        />
       }
       header={
         <ActivityCommentHeader
