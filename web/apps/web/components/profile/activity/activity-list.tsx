@@ -8,7 +8,7 @@ import { observer } from "mobx-react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { ChatOutline, HistoryOutline } from "@makeplane/propel/icons";
-import { Avatar } from "@makeplane/propel/components/avatar";
+import { Avatar } from "@plane/blocks/avatar";
 // plane imports
 import type { IUserActivityResponse } from "@plane/types";
 import { calculateTimeAgo, getFileURL } from "@plane/utils";
@@ -53,6 +53,7 @@ export const ActivityList = observer(function ActivityList(props: Props) {
                         <Avatar
                           size="md"
                           src={getFileURL(activityItem.actor_detail.avatar_url)}
+                          name={activityItem.actor_detail.is_bot ? "" : activityItem.actor_detail.display_name}
                           alt={activityItem.actor_detail.display_name}
                         />
                       )}
@@ -125,6 +126,9 @@ export const ActivityList = observer(function ActivityList(props: Props) {
                                   <Avatar
                                     size="sm"
                                     src={getFileURL(activityItem.actor_detail.avatar_url)}
+                                    name={
+                                      activityItem.actor_detail.is_bot ? "" : activityItem.actor_detail.display_name
+                                    }
                                     alt={activityItem.actor_detail.display_name}
                                   />
                                 )}

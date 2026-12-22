@@ -8,7 +8,7 @@ import { useState } from "react";
 import { observer } from "mobx-react";
 import { Controller, useForm } from "react-hook-form";
 // plane imports
-import { Avatar } from "@makeplane/propel/components/avatar";
+import { Avatar } from "@plane/blocks/avatar";
 import { InputField } from "@makeplane/propel/components/input-field";
 import { useTranslation } from "@plane/i18n";
 import { Button } from "@makeplane/propel/components/button";
