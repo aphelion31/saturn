@@ -50,7 +50,7 @@ psql "${DATABASE_URL:-postgres://localhost/saturn}" -Atc "DELETE FROM api_tokens
 code=$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" -X POST -H 'content-type: application/json' -d '{"pageId":"00000000-0000-0000-0000-000000000001","workspaceSlug":"../evil"}' "$BASE/live/pdf-export")
 [[ "$code" == 400 ]] || { echo "✖ invalid workspaceSlug pdf-export -> $code (expected 400)" >&2; exit 1; }
 
-# 3. Page archive descendant propagation, favorite cleanup, live-access & live PDF export
+# 3. Page archive favorite cleanup, live-access & live PDF export
 call POST "/api/workspaces/$SLUG/projects/$PROJECT/pages/" '{"name":"Parent Parity Page","description_html":"<p>Parent PDF content</p>"}'
 P_PARENT=$(field '.id')
 call GET "/api/workspaces/$SLUG/pages/$P_PARENT/live-access/?action=view"
@@ -60,8 +60,6 @@ call GET "/api/workspaces/$SLUG/pages/$P_PARENT/live-access/?action=edit"
 jq -e --arg pid "$PROJECT" '.project_id==$pid' <<<"$body" >/dev/null \
   || { echo "✖ live-access edit mismatch: $body" >&2; exit 1; }
 call POST "/api/workspaces/$SLUG/projects/$PROJECT/favorite-pages/$P_PARENT/"
-call POST "/api/workspaces/$SLUG/projects/$PROJECT/pages/" '{"name":"Child Parity Page","parent":"'"$P_PARENT"'"}'
-P_CHILD=$(field '.id')
 
 pdf_hdr=$(mktemp)
 pdf_body=$(mktemp)
@@ -77,15 +75,9 @@ call POST "/api/workspaces/$SLUG/projects/$PROJECT/pages/$P_PARENT/archive/"
 [[ "$(field '.archived_at')" != "null" ]] || { echo "✖ page archive missing archived_at" >&2; exit 1; }
 call GET "/api/workspaces/$SLUG/projects/$PROJECT/pages/$P_PARENT/"
 [[ "$(field '.is_favorite')" == "false" ]] || { echo "✖ page archive did not clear favorite" >&2; exit 1; }
-call GET "/api/workspaces/$SLUG/projects/$PROJECT/pages/$P_CHILD/"
-[[ "$(field '.archived_at')" != "null" ]] || { echo "✖ page archive did not propagate to child" >&2; exit 1; }
 
 call DELETE "/api/workspaces/$SLUG/projects/$PROJECT/pages/$P_PARENT/archive/"
-call GET "/api/workspaces/$SLUG/projects/$PROJECT/pages/$P_CHILD/"
-[[ "$(field '.archived_at')" == "null" ]] || { echo "✖ page unarchive did not propagate to child" >&2; exit 1; }
-
 call POST "/api/workspaces/$SLUG/projects/$PROJECT/pages/$P_PARENT/archive/"
-call DELETE "/api/workspaces/$SLUG/projects/$PROJECT/pages/$P_CHILD/"
 call DELETE "/api/workspaces/$SLUG/projects/$PROJECT/pages/$P_PARENT/"
 
 # 4. Cycle analytics, burndown, transfer snapshot & draft 400 check

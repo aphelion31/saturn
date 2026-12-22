@@ -104,36 +104,47 @@ const IS_FAVORITE: &str = "EXISTS (SELECT 1 FROM user_favorites f WHERE f.entity
     AND f.entity_identifier = c.id AND f.project_id = $1 AND f.user_id = $3 AND f.deleted_at IS NULL)";
 
 /// Issue counts per state group and the assignee ids. Filters match Plane: not archived, not draft, not deleted.
-const CYCLE_FROM: &str = "FROM cycles c
-    LEFT JOIN LATERAL (
-        SELECT count(*) AS total,
-            count(*) FILTER (WHERE s.group = 'backlog') AS backlog,
-            count(*) FILTER (WHERE s.group = 'unstarted') AS unstarted,
-            count(*) FILTER (WHERE s.group = 'started') AS started,
-            count(*) FILTER (WHERE s.group = 'completed') AS completed,
-            count(*) FILTER (WHERE s.group = 'cancelled') AS cancelled
-        FROM cycle_issues ci
-        JOIN issues i ON i.id = ci.issue_id AND i.deleted_at IS NULL AND i.archived_at IS NULL AND NOT i.is_draft
-        LEFT JOIN states s ON s.id = i.state_id
-        WHERE ci.cycle_id = c.id AND ci.deleted_at IS NULL
-    ) k ON true
-    LEFT JOIN LATERAL (
-        SELECT COALESCE(jsonb_agg(DISTINCT a.assignee_id), '[]'::jsonb) AS ids
-        FROM cycle_issues ci
-        JOIN issues i ON i.id = ci.issue_id AND i.deleted_at IS NULL AND i.archived_at IS NULL AND NOT i.is_draft
-        JOIN issue_assignees a ON a.issue_id = i.id AND a.deleted_at IS NULL
-        WHERE ci.cycle_id = c.id AND ci.deleted_at IS NULL
-    ) asg ON true";
+/// Restricted guests only count work items they created and receive an empty progress_snapshot.
+fn cycle_from(restricted_param: &str) -> String {
+    format!(
+        "FROM cycles c
+        LEFT JOIN LATERAL (
+            SELECT count(*) AS total,
+                count(*) FILTER (WHERE s.group = 'backlog') AS backlog,
+                count(*) FILTER (WHERE s.group = 'unstarted') AS unstarted,
+                count(*) FILTER (WHERE s.group = 'started') AS started,
+                count(*) FILTER (WHERE s.group = 'completed') AS completed,
+                count(*) FILTER (WHERE s.group = 'cancelled') AS cancelled
+            FROM cycle_issues ci
+            JOIN issues i ON i.id = ci.issue_id AND i.deleted_at IS NULL AND i.archived_at IS NULL AND NOT i.is_draft
+                AND (NOT {restricted_param} OR i.created_by_id = $3)
+            LEFT JOIN states s ON s.id = i.state_id
+            WHERE ci.cycle_id = c.id AND ci.deleted_at IS NULL
+        ) k ON true
+        LEFT JOIN LATERAL (
+            SELECT COALESCE(jsonb_agg(DISTINCT a.assignee_id), '[]'::jsonb) AS ids
+            FROM cycle_issues ci
+            JOIN issues i ON i.id = ci.issue_id AND i.deleted_at IS NULL AND i.archived_at IS NULL AND NOT i.is_draft
+                AND (NOT {restricted_param} OR i.created_by_id = $3)
+            JOIN issue_assignees a ON a.issue_id = i.id AND a.deleted_at IS NULL
+            WHERE ci.cycle_id = c.id AND ci.deleted_at IS NULL
+        ) asg ON true"
+    )
+}
 
 /// CycleSerializer fields plus list extras, and `status` (CURRENT / UPCOMING / COMPLETED / DRAFT).
+/// `$4` is `restricted_guest: bool`.
 pub(crate) fn cycle_select(where_sql: &str) -> String {
+    let from = cycle_from("$4");
     format!(
         "SELECT jsonb_build_object(
             'id', c.id, 'workspace_id', c.workspace_id, 'project_id', c.project_id, 'name', c.name,
             'description', c.description, 'start_date', c.start_date, 'end_date', c.end_date,
             'owned_by_id', c.owned_by_id, 'created_by', c.created_by_id, 'archived_at', c.archived_at,
             'view_props', c.view_props, 'sort_order', c.sort_order, 'external_source', c.external_source,
-            'external_id', c.external_id, 'progress_snapshot', c.progress_snapshot, 'logo_props', c.logo_props,
+            'external_id', c.external_id,
+            'progress_snapshot', CASE WHEN $4 THEN '{{}}'::jsonb ELSE c.progress_snapshot END,
+            'logo_props', c.logo_props,
             'version', c.version, 'is_favorite', {IS_FAVORITE},
             'total_issues', COALESCE(k.total, 0), 'backlog_issues', COALESCE(k.backlog, 0),
             'unstarted_issues', COALESCE(k.unstarted, 0), 'started_issues', COALESCE(k.started, 0),
@@ -144,7 +155,7 @@ pub(crate) fn cycle_select(where_sql: &str) -> String {
                 WHEN c.start_date > now() THEN 'UPCOMING'
                 WHEN c.end_date < now() THEN 'COMPLETED'
                 ELSE 'DRAFT' END)
-         {CYCLE_FROM}
+         {from}
          WHERE c.project_id = $1 AND c.workspace_id = $2 AND c.deleted_at IS NULL AND {where_sql}"
     )
 }
@@ -223,10 +234,11 @@ async fn project_tz(db: &sqlx::PgPool, project_id: Uuid) -> Result<Option<String
 
 /// Fetch one cycle by id in this project. 404 when missing, deleted or archived is false.
 async fn fetch_cycle(db: &sqlx::PgPool, ctx: &ProjectCtx, user: &CurrentUser, pk: Uuid) -> ApiResult {
-    let mut row: Value = sqlx::query_scalar(&format!("{} AND c.id = $4", cycle_select("TRUE")))
+    let mut row: Value = sqlx::query_scalar(&format!("{} AND c.id = $5", cycle_select("TRUE")))
         .bind(ctx.project_id)
         .bind(ctx.workspace_id())
         .bind(user.id)
+        .bind(ctx.restricted_guest())
         .bind(pk)
         .fetch_optional(db)
         .await?
@@ -256,6 +268,7 @@ async fn list(
         .bind(project_id)
         .bind(p.workspace_id())
         .bind(user.id)
+        .bind(p.restricted_guest())
         .fetch_all(&st.db)
         .await?;
         if !current.is_empty() {
@@ -269,6 +282,7 @@ async fn list(
         .bind(project_id)
         .bind(p.workspace_id())
         .bind(user.id)
+        .bind(p.restricted_guest())
         .fetch_all(&st.db)
         .await?;
     for row in &mut rows {
@@ -315,6 +329,10 @@ async fn create(
         ));
     }
     check_order(&start, &end)?;
+    validate_date_range(
+        start.as_deref().and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()),
+        end.as_deref().and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()),
+    )?;
     let id: Uuid = sqlx::query_scalar(&format!(
         "INSERT INTO cycles (id, name, description, start_date, end_date, owned_by_id, created_by_id, updated_by_id,
             project_id, workspace_id, timezone, view_props, logo_props, external_source, external_id, sort_order)
@@ -356,9 +374,9 @@ async fn update(
     let cur: (
         Option<chrono::DateTime<chrono::Utc>>,
         Option<chrono::DateTime<chrono::Utc>>,
-        bool,
+        Option<chrono::DateTime<chrono::Utc>>,
     ) = sqlx::query_as(
-        "SELECT c.archived_at, c.end_date, c.archived_at IS NULL FROM cycles c
+        "SELECT c.archived_at, c.start_date, c.end_date FROM cycles c
          WHERE c.id = $1 AND c.project_id = $2 AND c.workspace_id = $3 AND c.deleted_at IS NULL",
     )
     .bind(pk)
@@ -371,7 +389,7 @@ async fn update(
         return Err(ApiError::bad("Archived cycle cannot be updated"));
     }
     // A completed cycle only accepts sort_order changes, other fields are dropped like Plane does.
-    let completed = cur.1.is_some_and(|e| e < chrono::Utc::now());
+    let completed = cur.2.is_some_and(|e| e < chrono::Utc::now());
     let only_sort = completed && b.get("sort_order").is_some();
     if completed && !only_sort {
         return Err(ApiError::bad(
@@ -407,6 +425,19 @@ async fn update(
     // Plane checks the order only when both dates are in the request.
     if has_start && has_end {
         check_order(&start, &end)?;
+    }
+    if has_start || has_end {
+        let eff_start = if has_start {
+            start.as_deref().and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        } else {
+            cur.1.map(|d| d.date_naive())
+        };
+        let eff_end = if has_end {
+            end.as_deref().and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        } else {
+            cur.2.map(|d| d.date_naive())
+        };
+        validate_date_range(eff_start, eff_end)?;
     }
     let v: Option<Uuid> = sqlx::query_scalar(&format!(
         "UPDATE cycles c SET
@@ -689,6 +720,7 @@ async fn archived_list(
     .bind(project_id)
     .bind(p.workspace_id())
     .bind(user.id)
+    .bind(p.restricted_guest())
     .fetch_all(&st.db)
     .await?;
     for row in &mut rows {
@@ -705,12 +737,13 @@ async fn archived_retrieve(
     let p = require_project(&st.db, &user, &slug, project_id).await?;
     p.require(&[ADMIN, MEMBER])?;
     let mut row: Value = sqlx::query_scalar(&format!(
-        "{} AND c.id = $4 AND c.archived_at IS NOT NULL",
+        "{} AND c.id = $5 AND c.archived_at IS NOT NULL",
         cycle_select("TRUE")
     ))
     .bind(project_id)
     .bind(p.workspace_id())
     .bind(user.id)
+    .bind(p.restricted_guest())
     .bind(pk)
     .fetch_optional(&st.db)
     .await?
@@ -808,6 +841,7 @@ async fn progress(
             'total_issues', count(*))
          FROM cycle_issues ci
          JOIN issues i ON i.id = ci.issue_id AND i.project_id = $2 AND i.workspace_id = $3 AND i.deleted_at IS NULL AND i.archived_at IS NULL AND NOT i.is_draft
+             AND (NOT $4 OR i.created_by_id = $5)
          LEFT JOIN states s ON s.id = i.state_id AND s.project_id = $2 AND s.workspace_id = $3 AND s.deleted_at IS NULL
          LEFT JOIN LATERAL (SELECT CASE WHEN e.type = 'points' AND ep.value ~ '^ *([0-9]+\\.?[0-9]*|\\.[0-9]+) *$' THEN ep.value::float8 END AS v
             FROM estimate_points ep JOIN estimates e ON e.id = ep.estimate_id
@@ -817,6 +851,8 @@ async fn progress(
     .bind(pk)
     .bind(project_id)
     .bind(p.workspace_id())
+    .bind(p.restricted_guest())
+    .bind(user.id)
     .fetch_one(&st.db)
     .await?;
     Ok(Json(v))
@@ -830,6 +866,7 @@ async fn compute_cycle_distribution(
     start_date: Option<DateTime<Utc>>,
     end_date: Option<DateTime<Utc>>,
     analytic_type: &str,
+    visible_user: Option<Uuid>,
 ) -> ApiResult<Value> {
     let estimate_points: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM projects p JOIN estimates e ON e.id = p.estimate_id
@@ -863,7 +900,7 @@ async fn compute_cycle_distribution(
                     SUM(CASE WHEN ep.value ~ '^ *([0-9]+\\.?[0-9]*|\\.[0-9]+) *$' THEN ep.value::float8 END) FILTER (WHERE i.completed_at IS NOT NULL) AS completed_estimates,
                     SUM(CASE WHEN ep.value ~ '^ *([0-9]+\\.?[0-9]*|\\.[0-9]+) *$' THEN ep.value::float8 END) FILTER (WHERE i.completed_at IS NULL) AS pending_estimates
                 FROM cycle_issues ci
-                JOIN issues i ON i.id = ci.issue_id AND {ACTIVE}
+                JOIN issues i ON i.id = ci.issue_id AND {ACTIVE} AND ($4::uuid IS NULL OR i.created_by_id = $4)
                 LEFT JOIN estimate_points ep ON ep.id = i.estimate_point_id AND ep.deleted_at IS NULL
                 LEFT JOIN issue_assignees ia ON ia.issue_id = i.id AND ia.deleted_at IS NULL
                 LEFT JOIN users u ON u.id = ia.assignee_id
@@ -874,6 +911,7 @@ async fn compute_cycle_distribution(
         .bind(cycle_id)
         .bind(project_id)
         .bind(ws)
+        .bind(visible_user)
         .fetch_one(&mut *conn)
         .await?
     } else {
@@ -890,7 +928,7 @@ async fn compute_cycle_distribution(
                     COUNT(ia.assignee_id) FILTER (WHERE i.completed_at IS NOT NULL) AS completed_issues,
                     COUNT(ia.assignee_id) FILTER (WHERE i.completed_at IS NULL) AS pending_issues
                 FROM cycle_issues ci
-                JOIN issues i ON i.id = ci.issue_id AND {ACTIVE}
+                JOIN issues i ON i.id = ci.issue_id AND {ACTIVE} AND ($4::uuid IS NULL OR i.created_by_id = $4)
                 LEFT JOIN issue_assignees ia ON ia.issue_id = i.id AND ia.deleted_at IS NULL
                 LEFT JOIN users u ON u.id = ia.assignee_id
                 WHERE ci.cycle_id = $1 AND ci.project_id = $2 AND ci.workspace_id = $3 AND ci.deleted_at IS NULL
@@ -900,6 +938,7 @@ async fn compute_cycle_distribution(
         .bind(cycle_id)
         .bind(project_id)
         .bind(ws)
+        .bind(visible_user)
         .fetch_one(&mut *conn)
         .await?
     };
@@ -916,7 +955,7 @@ async fn compute_cycle_distribution(
                     SUM(CASE WHEN ep.value ~ '^ *([0-9]+\\.?[0-9]*|\\.[0-9]+) *$' THEN ep.value::float8 END) FILTER (WHERE i.completed_at IS NOT NULL) AS completed_estimates,
                     SUM(CASE WHEN ep.value ~ '^ *([0-9]+\\.?[0-9]*|\\.[0-9]+) *$' THEN ep.value::float8 END) FILTER (WHERE i.completed_at IS NULL) AS pending_estimates
                 FROM cycle_issues ci
-                JOIN issues i ON i.id = ci.issue_id AND {ACTIVE}
+                JOIN issues i ON i.id = ci.issue_id AND {ACTIVE} AND ($4::uuid IS NULL OR i.created_by_id = $4)
                 LEFT JOIN estimate_points ep ON ep.id = i.estimate_point_id AND ep.deleted_at IS NULL
                 LEFT JOIN issue_labels il ON il.issue_id = i.id AND il.deleted_at IS NULL
                 LEFT JOIN labels l ON l.id = il.label_id AND l.deleted_at IS NULL
@@ -927,6 +966,7 @@ async fn compute_cycle_distribution(
         .bind(cycle_id)
         .bind(project_id)
         .bind(ws)
+        .bind(visible_user)
         .fetch_one(&mut *conn)
         .await?
     } else {
@@ -941,7 +981,7 @@ async fn compute_cycle_distribution(
                     COUNT(il.label_id) FILTER (WHERE i.completed_at IS NOT NULL) AS completed_issues,
                     COUNT(il.label_id) FILTER (WHERE i.completed_at IS NULL) AS pending_issues
                 FROM cycle_issues ci
-                JOIN issues i ON i.id = ci.issue_id AND {ACTIVE}
+                JOIN issues i ON i.id = ci.issue_id AND {ACTIVE} AND ($4::uuid IS NULL OR i.created_by_id = $4)
                 LEFT JOIN issue_labels il ON il.issue_id = i.id AND il.deleted_at IS NULL
                 LEFT JOIN labels l ON l.id = il.label_id AND l.deleted_at IS NULL
                 WHERE ci.cycle_id = $1 AND ci.project_id = $2 AND ci.workspace_id = $3 AND ci.deleted_at IS NULL
@@ -951,6 +991,7 @@ async fn compute_cycle_distribution(
         .bind(cycle_id)
         .bind(project_id)
         .bind(ws)
+        .bind(visible_user)
         .fetch_one(&mut *conn)
         .await?
     };
@@ -966,20 +1007,21 @@ async fn compute_cycle_distribution(
             let total_pts: f64 = sqlx::query_scalar(&format!(
                 "SELECT COALESCE(SUM(CASE WHEN ep.value ~ '^ *([0-9]+\\.?[0-9]*|\\.[0-9]+) *$' THEN ep.value::float8 END), 0)::float8
                  FROM cycle_issues ci
-                 JOIN issues i ON i.id = ci.issue_id AND {ACTIVE}
+                 JOIN issues i ON i.id = ci.issue_id AND {ACTIVE} AND ($4::uuid IS NULL OR i.created_by_id = $4)
                  JOIN estimate_points ep ON ep.id = i.estimate_point_id AND ep.deleted_at IS NULL
                  WHERE ci.cycle_id = $1 AND ci.project_id = $2 AND ci.workspace_id = $3 AND ci.deleted_at IS NULL"
             ))
             .bind(cycle_id)
             .bind(project_id)
             .bind(ws)
+            .bind(visible_user)
             .fetch_one(&mut *conn)
             .await?;
 
             let completed: Vec<(NaiveDate, f64)> = sqlx::query_as(&format!(
                 "SELECT (i.completed_at AT TIME ZONE 'UTC')::date AS d, COALESCE(SUM(CASE WHEN ep.value ~ '^ *([0-9]+\\.?[0-9]*|\\.[0-9]+) *$' THEN ep.value::float8 END), 0)::float8
                  FROM cycle_issues ci
-                 JOIN issues i ON i.id = ci.issue_id AND {ACTIVE}
+                 JOIN issues i ON i.id = ci.issue_id AND {ACTIVE} AND ($4::uuid IS NULL OR i.created_by_id = $4)
                  JOIN estimate_points ep ON ep.id = i.estimate_point_id AND ep.deleted_at IS NULL
                  WHERE ci.cycle_id = $1 AND ci.project_id = $2 AND ci.workspace_id = $3 AND ci.deleted_at IS NULL
                    AND i.completed_at IS NOT NULL
@@ -988,6 +1030,7 @@ async fn compute_cycle_distribution(
             .bind(cycle_id)
             .bind(project_id)
             .bind(ws)
+            .bind(visible_user)
             .fetch_all(&mut *conn)
             .await?;
 
@@ -1004,19 +1047,20 @@ async fn compute_cycle_distribution(
         } else {
             let total_issues: i64 = sqlx::query_scalar(&format!(
                 "SELECT COUNT(*) FROM cycle_issues ci
-                 JOIN issues i ON i.id = ci.issue_id AND {ACTIVE}
+                 JOIN issues i ON i.id = ci.issue_id AND {ACTIVE} AND ($4::uuid IS NULL OR i.created_by_id = $4)
                  WHERE ci.cycle_id = $1 AND ci.project_id = $2 AND ci.workspace_id = $3 AND ci.deleted_at IS NULL"
             ))
             .bind(cycle_id)
             .bind(project_id)
             .bind(ws)
+            .bind(visible_user)
             .fetch_one(&mut *conn)
             .await?;
 
             let completed: Vec<(NaiveDate, i64)> = sqlx::query_as(&format!(
                 "SELECT (i.completed_at AT TIME ZONE 'UTC')::date AS d, COUNT(*)
                  FROM cycle_issues ci
-                 JOIN issues i ON i.id = ci.issue_id AND {ACTIVE}
+                 JOIN issues i ON i.id = ci.issue_id AND {ACTIVE} AND ($4::uuid IS NULL OR i.created_by_id = $4)
                  WHERE ci.cycle_id = $1 AND ci.project_id = $2 AND ci.workspace_id = $3 AND ci.deleted_at IS NULL
                    AND i.completed_at IS NOT NULL
                  GROUP BY 1 ORDER BY 1"
@@ -1024,6 +1068,7 @@ async fn compute_cycle_distribution(
             .bind(cycle_id)
             .bind(project_id)
             .bind(ws)
+            .bind(visible_user)
             .fetch_all(&mut *conn)
             .await?;
 
@@ -1074,7 +1119,7 @@ async fn analytics(
     if start_date.is_none() || end_date.is_none() {
         return Err(ApiError::bad("Cycle has no start or end date"));
     }
-    if snapshot.as_object().is_some_and(|m| !m.is_empty()) {
+    if !p.restricted_guest() && snapshot.as_object().is_some_and(|m| !m.is_empty()) {
         let dist = snapshot.get("distribution").cloned().unwrap_or_else(|| json!({}));
         return Ok(Json(json!({
             "labels": dist.get("labels").cloned().unwrap_or_else(|| json!([])),
@@ -1092,6 +1137,7 @@ async fn analytics(
         start_date,
         end_date,
         analytic_type,
+        p.restricted_guest().then_some(user.id),
     )
     .await?;
     Ok(Json(dist))
@@ -1378,6 +1424,7 @@ async fn transfer(
         src_start,
         src_end,
         "issues",
+        None,
     )
     .await?;
     let has_points: bool = sqlx::query_scalar(
@@ -1397,6 +1444,7 @@ async fn transfer(
             src_start,
             src_end,
             "points",
+            None,
         )
         .await?
     } else {
@@ -1468,8 +1516,9 @@ async fn transfer(
 /// member of (Plane's `WorkspaceCyclesEndpoint`). Reuses the per-project shape.
 async fn workspace_list(State(st): State<AppState>, user: CurrentUser, Path(slug): Path<String>) -> ApiResult {
     let ws = require_workspace(&st.db, &user, &slug).await?;
-    let projects: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT pm.project_id, p.timezone FROM project_members pm JOIN projects p ON p.id = pm.project_id
+    let projects: Vec<(Uuid, String, bool)> = sqlx::query_as(
+        "SELECT pm.project_id, p.timezone, (pm.role = 5 AND NOT COALESCE(p.guest_view_all_features, false))
+         FROM project_members pm JOIN projects p ON p.id = pm.project_id
          WHERE pm.workspace_id = $1 AND pm.member_id = $2 AND pm.is_active AND pm.deleted_at IS NULL
            AND p.deleted_at IS NULL AND p.archived_at IS NULL",
     )
@@ -1482,11 +1531,12 @@ async fn workspace_list(State(st): State<AppState>, user: CurrentUser, Path(slug
         cycle_select("TRUE")
     );
     let mut out = Vec::new();
-    for (project_id, tz) in projects {
+    for (project_id, tz, restricted) in projects {
         let rows: Vec<Value> = sqlx::query_scalar(&sql)
             .bind(project_id)
             .bind(ws.workspace_id)
             .bind(user.id)
+            .bind(restricted)
             .fetch_all(&st.db)
             .await?;
         out.extend(rows.into_iter().map(|mut row| {

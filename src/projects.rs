@@ -331,7 +331,7 @@ async fn accept_invite(
     }
     sqlx::query("UPDATE project_member_invites SET accepted=$4,responded_at=now(),updated_at=now(),updated_by_id=$5 WHERE id=$1 AND project_id=$2 AND workspace_id=$3").bind(invite).bind(project).bind(workspace).bind(accepted).bind(user.id).execute(&mut *tx).await?;
     if accepted {
-        sqlx::query("INSERT INTO workspace_members (workspace_id,member_id,role,created_by_id,updated_by_id) VALUES ($1,$2,$3,$2,$2) ON CONFLICT (workspace_id,member_id) WHERE deleted_at IS NULL DO UPDATE SET is_active=true,updated_at=now()").bind(workspace).bind(user.id).bind(if role>=15 {15i16} else {role}).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO workspace_members (workspace_id,member_id,role,created_by_id,updated_by_id) VALUES ($1,$2,$3,$2,$2) ON CONFLICT (workspace_id,member_id) WHERE deleted_at IS NULL DO UPDATE SET role=CASE WHEN NOT workspace_members.is_active THEN EXCLUDED.role ELSE workspace_members.role END,is_active=true,updated_at=now()").bind(workspace).bind(user.id).bind(if role>=15 {15i16} else {role}).execute(&mut *tx).await?;
         sqlx::query("INSERT INTO project_members (workspace_id,project_id,member_id,role,created_by_id,updated_by_id) VALUES ($1,$2,$3,$4,$3,$3) ON CONFLICT (project_id,member_id) WHERE deleted_at IS NULL DO UPDATE SET is_active=true,role=EXCLUDED.role,updated_at=now()").bind(workspace).bind(project).bind(user.id).bind(role).execute(&mut *tx).await?;
     }
     tx.commit().await?;

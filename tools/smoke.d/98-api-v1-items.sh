@@ -173,3 +173,19 @@ v1 DELETE "$V1/$V1_FOR_SUB/"
 v1 DELETE "$V1/$V1_PAR/"
 psql "${DATABASE_URL:-postgres://localhost/saturn}" -X -q -c "DELETE FROM api_tokens WHERE user_id='$V1_SUB_UID'; DELETE FROM project_members WHERE member_id='$V1_SUB_UID'; DELETE FROM workspace_members WHERE member_id='$V1_SUB_UID'"
 echo "✔ Plane #10542/#10554: v1 comment sanitize & foreign sub-issue detach verified"
+
+# Plane #10771: v1 PATCH on archived work item returns 404
+v1 POST "$V1/" '{"name":"V1ArchTarget"}'
+V1_ARCH_ID=$(field '.id')
+psql "${DATABASE_URL:-postgres://localhost/saturn}" -X -q -c "UPDATE issues SET archived_at = now() WHERE id = '$V1_ARCH_ID'"
+code=$(curl -s -H "X-Api-Key: $TOKEN" -o /dev/null -w '%{http_code}' -X PATCH -H 'content-type: application/json' -d '{"name":"ShouldFail"}' "$BASE$V1/$V1_ARCH_ID/")
+[[ "$code" == 404 ]] || { echo "✖ Plane #10771: v1 PATCH archived work item -> $code (expected 404)" >&2; exit 1; }
+psql "${DATABASE_URL:-postgres://localhost/saturn}" -X -q -c "UPDATE issues SET deleted_at = now() WHERE id = '$V1_ARCH_ID'"
+echo "✔ Plane #10771: v1 PATCH archived work item -> 404"
+
+# Plane #10489: user-stats filters subscribed_issues cleanly without 500
+ST_UID=$(curl -fsS -b "$jar" "$BASE/api/users/me/" | jq -r '.id')
+call GET "/api/workspaces/$SLUG/user-stats/$ST_UID/?priority=high"
+jq -e 'has("subscribed_issues") and (.subscribed_issues | type == "number")' <<<"$body" >/dev/null \
+  || { echo "✖ Plane #10489: user-stats ?priority=high missing subscribed_issues: $body" >&2; exit 1; }
+echo "✔ Plane #10489: user-stats applies work item filters to subscribed_issues"

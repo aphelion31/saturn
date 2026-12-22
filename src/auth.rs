@@ -634,10 +634,19 @@ async fn magic_generate(
     }
     let key = format!("magic_{email}");
     let issue_key = format!("issued:{email}");
+    let ip = client_ip(&headers);
+    let issue_ip_key = format!("issued_ip:{email}:{ip}");
+    const MAX_MAGIC_CODES_PER_IP: i32 = 4;
+    const MAX_MAGIC_CODES_TOTAL: i32 = 12;
     let token = format!("{:08}", rand::thread_rng().gen_range(10_000_000..100_000_000));
     let mut tx = st.db.begin().await?;
-    let issued: (i32,) = sqlx::query_as("INSERT INTO saturn_magic_codes (key, token, attempts, expires_at) VALUES ($1, '', 1, now() + interval '10 minutes') ON CONFLICT (key) DO UPDATE SET attempts = CASE WHEN saturn_magic_codes.expires_at <= now() THEN 1 ELSE saturn_magic_codes.attempts + 1 END, expires_at = CASE WHEN saturn_magic_codes.expires_at <= now() THEN now() + interval '10 minutes' ELSE saturn_magic_codes.expires_at END RETURNING attempts").bind(issue_key).fetch_one(&mut *tx).await?;
-    if issued.0 > 4 {
+    let issued_by_ip: (i32,) = sqlx::query_as("INSERT INTO saturn_magic_codes (key, token, attempts, expires_at) VALUES ($1, '', 1, now() + interval '10 minutes') ON CONFLICT (key) DO UPDATE SET attempts = CASE WHEN saturn_magic_codes.expires_at <= now() THEN 1 ELSE saturn_magic_codes.attempts + 1 END, expires_at = CASE WHEN saturn_magic_codes.expires_at <= now() THEN now() + interval '10 minutes' ELSE saturn_magic_codes.expires_at END RETURNING attempts").bind(&issue_ip_key).fetch_one(&mut *tx).await?;
+    let mut issued_total = 0;
+    if issued_by_ip.0 <= MAX_MAGIC_CODES_PER_IP {
+        let row: (i32,) = sqlx::query_as("INSERT INTO saturn_magic_codes (key, token, attempts, expires_at) VALUES ($1, '', 1, now() + interval '10 minutes') ON CONFLICT (key) DO UPDATE SET attempts = CASE WHEN saturn_magic_codes.expires_at <= now() THEN 1 ELSE saturn_magic_codes.attempts + 1 END, expires_at = CASE WHEN saturn_magic_codes.expires_at <= now() THEN now() + interval '10 minutes' ELSE saturn_magic_codes.expires_at END RETURNING attempts").bind(&issue_key).fetch_one(&mut *tx).await?;
+        issued_total = row.0;
+    }
+    if issued_by_ip.0 > MAX_MAGIC_CODES_PER_IP || issued_total > MAX_MAGIC_CODES_TOTAL {
         tx.commit().await?;
         let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE email = $1)")
             .bind(&email)
@@ -655,6 +664,10 @@ async fn magic_generate(
             .into_response());
     }
     sqlx::query("INSERT INTO saturn_magic_codes (key, token, attempts, expires_at) VALUES ($1,$2,0,now() + interval '10 minutes') ON CONFLICT (key) DO UPDATE SET token=$2, attempts=0, expires_at=now() + interval '10 minutes'").bind(&key).bind(&token).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM saturn_magic_codes WHERE key LIKE $1")
+        .bind(format!("magic_ip:{email}:%"))
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     crate::outbound::send_mail_bg(
         &st,
@@ -733,43 +746,69 @@ async fn magic_auth(
         }
     }
     let key = format!("magic_{email}");
+    let ip = client_ip(&headers);
+    let ip_key = format!("magic_ip:{email}:{ip}");
+    const MAX_MAGIC_VERIFY_PER_IP: i32 = 5;
+    const MAX_MAGIC_VERIFY_TOTAL: i32 = 25;
     let mut tx = st.db.begin().await?;
-    let record: Option<(String, i32)> =
-        sqlx::query_as("SELECT token, attempts FROM saturn_magic_codes WHERE key=$1 AND expires_at > now() FOR UPDATE")
-            .bind(&key)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some((expected, attempts)) = record else {
+    let record: Option<(String, i32, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "SELECT token, attempts, expires_at FROM saturn_magic_codes WHERE key=$1 AND expires_at > now() FOR UPDATE",
+    )
+    .bind(&key)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((expected, attempts, expires_at)) = record else {
         return Ok(fail(&format!("EXPIRED_MAGIC_CODE_{suffix}")));
     };
-    if !token_matches(&expected, supplied.trim()) {
-        if attempts + 1 >= 5 {
-            sqlx::query("DELETE FROM saturn_magic_codes WHERE key=$1")
+    let (ip_attempts,): (i32,) = sqlx::query_as(
+        "INSERT INTO saturn_magic_codes (key, token, attempts, expires_at)
+         VALUES ($1, '', 1, $2)
+         ON CONFLICT (key) DO UPDATE SET
+            attempts = CASE WHEN saturn_magic_codes.expires_at <= now() THEN 1 ELSE saturn_magic_codes.attempts + 1 END,
+            expires_at = $2
+         RETURNING attempts",
+    )
+    .bind(&ip_key)
+    .bind(expires_at)
+    .fetch_one(&mut *tx)
+    .await?;
+    if ip_attempts > MAX_MAGIC_VERIFY_PER_IP {
+        tx.commit().await?;
+        return Ok(fail(&format!("EMAIL_CODE_ATTEMPT_EXHAUSTED_{suffix}")));
+    }
+    let total_attempts = attempts + 1;
+    let total_exhausted = total_attempts > MAX_MAGIC_VERIFY_TOTAL;
+    if !total_exhausted && token_matches(&expected, supplied.trim()) {
+        sqlx::query("DELETE FROM saturn_magic_codes WHERE key=$1 OR key=$2 OR key LIKE $3")
+            .bind(&key)
+            .bind(format!("issued:{email}"))
+            .bind(format!("magic_ip:{email}:%"))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    } else {
+        let exhausted = total_attempts >= MAX_MAGIC_VERIFY_TOTAL;
+        if exhausted {
+            sqlx::query("DELETE FROM saturn_magic_codes WHERE key=$1 OR key LIKE $2")
                 .bind(&key)
+                .bind(format!("magic_ip:{email}:%"))
                 .execute(&mut *tx)
                 .await?;
         } else {
-            sqlx::query("UPDATE saturn_magic_codes SET attempts=attempts+1 WHERE key=$1")
+            sqlx::query("UPDATE saturn_magic_codes SET attempts=$2 WHERE key=$1")
                 .bind(&key)
+                .bind(total_attempts)
                 .execute(&mut *tx)
                 .await?;
         }
         tx.commit().await?;
-        return Ok(fail(&format!(
-            "{}_{suffix}",
-            if attempts + 1 >= 5 {
-                "EMAIL_CODE_ATTEMPT_EXHAUSTED"
-            } else {
-                "INVALID_MAGIC_CODE"
-            }
-        )));
+        let code_name = if exhausted || ip_attempts == MAX_MAGIC_VERIFY_PER_IP {
+            "EMAIL_CODE_ATTEMPT_EXHAUSTED"
+        } else {
+            "INVALID_MAGIC_CODE"
+        };
+        return Ok(fail(&format!("{code_name}_{suffix}")));
     }
-    sqlx::query("DELETE FROM saturn_magic_codes WHERE key=$1 OR key=$2")
-        .bind(&key)
-        .bind(format!("issued:{email}"))
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
     let (id, flip_autoset) = if let Some((id, _, _, _, was_verified)) = row {
         let flip = claim_unverified_on_autoset_login(&st, id, was_verified).await?;
         (id, flip)
@@ -865,6 +904,21 @@ async fn forgot(st: AppState, h: HeaderMap, b: EmailCheck, app: App) -> Result<R
             .fetch_optional(&st.db)
             .await?;
     if let Some((id, password)) = row {
+        let (sent,): (i32,) = sqlx::query_as(
+            "INSERT INTO saturn_magic_codes (key, token, attempts, expires_at)
+             VALUES ($1, '', 1, now() + interval '1 hour')
+             ON CONFLICT (key) DO UPDATE SET
+                attempts = CASE WHEN saturn_magic_codes.expires_at <= now() THEN 1 ELSE saturn_magic_codes.attempts + 1 END,
+                expires_at = CASE WHEN saturn_magic_codes.expires_at <= now() THEN now() + interval '1 hour'
+                                  ELSE saturn_magic_codes.expires_at END
+             RETURNING attempts",
+        )
+        .bind(format!("forgot_password_issued:{email}"))
+        .fetch_one(&st.db)
+        .await?;
+        if sent > 5 {
+            return Ok(rate_limit_response());
+        }
         let timestamp = chrono::Utc::now().timestamp();
         let token = reset_token(&st.cfg.secret_key, id, &password, timestamp);
         let uid = URL_SAFE_NO_PAD.encode(id.to_string());
@@ -1549,22 +1603,27 @@ async fn admin_sign_in(
     if !valid_email(&email) {
         return Ok(back("INVALID_ADMIN_EMAIL"));
     }
-    let row: Option<(Uuid, String, bool)> =
-        sqlx::query_as("SELECT id, password, is_active FROM users WHERE email = $1")
+    let row: Option<(Uuid, String, bool, bool)> =
+        sqlx::query_as("SELECT id, password, is_active, is_bot FROM users WHERE email = $1")
             .bind(&email)
             .fetch_optional(&st.db)
             .await?;
-    let Some((id, hash, active)) = row else {
+    let Some((id, hash, active, bot)) = row else {
         session::verify_dummy_async().await;
         return Ok(back("ADMIN_AUTHENTICATION_FAILED"));
     };
-    let valid_pw = if !active {
+    if bot {
         session::verify_dummy_async().await;
-        false
-    } else {
-        session::check_password_async(password.clone(), hash.clone()).await?
-    };
-    if !valid_pw || !is_instance_admin(&st, id).await? {
+        return Ok(back("ADMIN_AUTHENTICATION_FAILED"));
+    }
+    let valid_pw = session::check_password_async(password.clone(), hash.clone()).await?;
+    if !valid_pw {
+        return Ok(back("ADMIN_AUTHENTICATION_FAILED"));
+    }
+    if !active {
+        return Ok(err_redirect(&st, App::Admin, "", "ADMIN_USER_DEACTIVATED", None));
+    }
+    if !is_instance_admin(&st, id).await? {
         return Ok(back("ADMIN_AUTHENTICATION_FAILED"));
     }
     if session::needs_rehash(&hash) {

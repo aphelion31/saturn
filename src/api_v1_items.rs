@@ -1483,9 +1483,9 @@ async fn update(
     };
     let mut tx = st.db.begin().await?;
     let webhook_before = crate::webhook_out::model_data(&st.db, "issue", pk, p.workspace_id()).await?;
-    let old: Option<(Option<chrono::NaiveDate>, Option<chrono::NaiveDate>, Option<Uuid>)> = sqlx::query_as(
-        "SELECT i.start_date, i.target_date, i.state_id FROM issues i WHERE i.id = $1 AND i.project_id = $2 AND i.workspace_id = $3 AND i.deleted_at IS NULL AND NOT i.is_draft AND (NOT $4 OR i.created_by_id = $5) FOR UPDATE"
-    )
+    let old: Option<(Option<chrono::NaiveDate>, Option<chrono::NaiveDate>, Option<Uuid>)> = sqlx::query_as(&format!(
+        "SELECT i.start_date, i.target_date, i.state_id FROM issues i WHERE i.id = $1 AND i.project_id = $2 AND i.workspace_id = $3 AND {ACTIVE} AND (NOT $4 OR i.created_by_id = $5) FOR UPDATE"
+    ))
     .bind(pk)
     .bind(project_id)
     .bind(p.workspace_id())

@@ -712,39 +712,49 @@ fn parse_day(b: &Value, k: &str) -> Result<Option<String>, ApiError> {
     Ok(Some(day.to_string()))
 }
 
-const CYCLE_DETAIL_JSON: &str = "(to_jsonb(c)-'workspace_id'-'project_id'-'owned_by_id'-'created_by_id'-'updated_by_id'-'deleted_at') || jsonb_build_object(
-    'workspace',c.workspace_id,
-    'project',c.project_id,
-    'owned_by',c.owned_by_id,
-    'created_by',c.created_by_id,
-    'updated_by',c.updated_by_id,
-    'total_issues',COALESCE(k.total, 0),
-    'completed_issues',COALESCE(k.completed, 0),
-    'cancelled_issues',COALESCE(k.cancelled, 0),
-    'started_issues',COALESCE(k.started, 0),
-    'unstarted_issues',COALESCE(k.unstarted, 0),
-    'backlog_issues',COALESCE(k.backlog, 0),
-    'total_estimates',k.total_est,
-    'completed_estimates',k.comp_est,
-    'started_estimates',k.start_est
-)";
+fn cycle_detail_json(restricted_param: &str) -> String {
+    format!(
+        "(to_jsonb(c)-'workspace_id'-'project_id'-'owned_by_id'-'created_by_id'-'updated_by_id'-'deleted_at') || jsonb_build_object(
+            'workspace',c.workspace_id,
+            'project',c.project_id,
+            'owned_by',c.owned_by_id,
+            'created_by',c.created_by_id,
+            'updated_by',c.updated_by_id,
+            'progress_snapshot',CASE WHEN {restricted_param} THEN '{{}}'::jsonb ELSE c.progress_snapshot END,
+            'total_issues',COALESCE(k.total, 0),
+            'completed_issues',COALESCE(k.completed, 0),
+            'cancelled_issues',COALESCE(k.cancelled, 0),
+            'started_issues',COALESCE(k.started, 0),
+            'unstarted_issues',COALESCE(k.unstarted, 0),
+            'backlog_issues',COALESCE(k.backlog, 0),
+            'total_estimates',k.total_est,
+            'completed_estimates',k.comp_est,
+            'started_estimates',k.start_est
+        )"
+    )
+}
 
-const CYCLE_COUNTS_FROM: &str = "LEFT JOIN LATERAL (
-    SELECT count(*) AS total,
-        count(*) FILTER (WHERE s.group = 'backlog') AS backlog,
-        count(*) FILTER (WHERE s.group = 'unstarted') AS unstarted,
-        count(*) FILTER (WHERE s.group = 'started') AS started,
-        count(*) FILTER (WHERE s.group = 'completed') AS completed,
-        count(*) FILTER (WHERE s.group = 'cancelled') AS cancelled,
-        sum(ep.key)::float8 AS total_est,
-        sum(ep.key) FILTER (WHERE s.group = 'completed')::float8 AS comp_est,
-        sum(ep.key) FILTER (WHERE s.group = 'started')::float8 AS start_est
-    FROM cycle_issues ci
-    JOIN issues i ON i.id = ci.issue_id AND i.deleted_at IS NULL AND i.archived_at IS NULL AND NOT i.is_draft
-    LEFT JOIN states s ON s.id = i.state_id
-    LEFT JOIN estimate_points ep ON ep.id = i.estimate_point_id AND ep.deleted_at IS NULL
-    WHERE ci.cycle_id = c.id AND ci.deleted_at IS NULL
-) k ON true";
+fn cycle_counts_from(restricted_param: &str, user_param: &str) -> String {
+    format!(
+        "LEFT JOIN LATERAL (
+            SELECT count(*) AS total,
+                count(*) FILTER (WHERE s.group = 'backlog') AS backlog,
+                count(*) FILTER (WHERE s.group = 'unstarted') AS unstarted,
+                count(*) FILTER (WHERE s.group = 'started') AS started,
+                count(*) FILTER (WHERE s.group = 'completed') AS completed,
+                count(*) FILTER (WHERE s.group = 'cancelled') AS cancelled,
+                sum(ep.key)::float8 AS total_est,
+                sum(ep.key) FILTER (WHERE s.group = 'completed')::float8 AS comp_est,
+                sum(ep.key) FILTER (WHERE s.group = 'started')::float8 AS start_est
+            FROM cycle_issues ci
+            JOIN issues i ON i.id = ci.issue_id AND i.deleted_at IS NULL AND i.archived_at IS NULL AND NOT i.is_draft
+                AND (NOT {restricted_param} OR i.created_by_id = {user_param})
+            LEFT JOIN states s ON s.id = i.state_id
+            LEFT JOIN estimate_points ep ON ep.id = i.estimate_point_id AND ep.deleted_at IS NULL
+            WHERE ci.cycle_id = c.id AND ci.deleted_at IS NULL
+        ) k ON true"
+    )
+}
 
 const CYCLE_ISSUE_JSON: &str = "(to_jsonb(ci)-'workspace_id'-'project_id'-'cycle_id'-'issue_id'-'created_by_id'-'updated_by_id'-'deleted_at') || jsonb_build_object('workspace',ci.workspace_id,'project',ci.project_id,'cycle',ci.cycle_id,'issue',ci.issue_id,'created_by',ci.created_by_id,'updated_by',ci.updated_by_id,'sub_issues_count',(SELECT count(*) FROM issues sub WHERE sub.parent_id=ci.issue_id AND sub.deleted_at IS NULL AND sub.archived_at IS NULL AND NOT sub.is_draft))";
 
@@ -768,14 +778,18 @@ async fn v1_cycles(
         _ => "",
     };
     let rows: Vec<Value> = sqlx::query_scalar(&format!(
-        "SELECT {CYCLE_DETAIL_JSON} FROM cycles c {CYCLE_COUNTS_FROM}
+        "SELECT {sel} FROM cycles c {from}
          JOIN projects p ON p.id = c.project_id AND p.workspace_id = c.workspace_id
          WHERE c.project_id = $1 AND c.workspace_id = $2 AND c.deleted_at IS NULL AND c.archived_at IS NULL
            AND p.deleted_at IS NULL AND p.archived_at IS NULL {cond}
-         ORDER BY c.created_at DESC, c.id"
+         ORDER BY c.created_at DESC, c.id",
+        sel = cycle_detail_json("$3"),
+        from = cycle_counts_from("$3", "$4"),
     ))
     .bind(pid)
     .bind(p.workspace_id())
+    .bind(p.restricted_guest())
+    .bind(user.id)
     .fetch_all(&st.db)
     .await?;
 
@@ -795,12 +809,16 @@ async fn v1_cycle(
     p.require(&[ADMIN, MEMBER, GUEST])?;
     json_row(
         sqlx::query_scalar(&format!(
-            "SELECT {CYCLE_DETAIL_JSON} FROM cycles c {CYCLE_COUNTS_FROM}
-             WHERE c.id = $1 AND c.project_id = $2 AND c.workspace_id = $3 AND c.deleted_at IS NULL AND c.archived_at IS NULL"
+            "SELECT {sel} FROM cycles c {from}
+             WHERE c.id = $1 AND c.project_id = $2 AND c.workspace_id = $3 AND c.deleted_at IS NULL AND c.archived_at IS NULL",
+            sel = cycle_detail_json("$4"),
+            from = cycle_counts_from("$4", "$5"),
         ))
         .bind(cid)
         .bind(pid)
-        .bind(p.workspace_id()),
+        .bind(p.workspace_id())
+        .bind(p.restricted_guest())
+        .bind(user.id),
         &st.db,
     )
     .await
@@ -896,6 +914,10 @@ async fn v1_create_cycle(
     {
         return Err(ApiError::bad("Start date cannot exceed end date"));
     }
+    validate_date_range(
+        start.as_deref().and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()),
+        end.as_deref().and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()),
+    )?;
 
     if let (Some(ext_id), Some(ext_src)) = (s(&b, "external_id"), s(&b, "external_source")) {
         let exists: Option<Uuid> = sqlx::query_scalar(
@@ -961,11 +983,12 @@ async fn v1_update_cycle(
     type CycleUpdateRow = (
         Option<DateTime<Utc>>,
         Option<DateTime<Utc>>,
+        Option<DateTime<Utc>>,
         Option<String>,
         Option<String>,
     );
     let cur: CycleUpdateRow = sqlx::query_as(
-        "SELECT c.archived_at, c.end_date, c.external_id, c.external_source FROM cycles c
+        "SELECT c.archived_at, c.start_date, c.end_date, c.external_id, c.external_source FROM cycles c
          WHERE c.id = $1 AND c.project_id = $2 AND c.workspace_id = $3 AND c.deleted_at IS NULL",
     )
     .bind(cid)
@@ -979,7 +1002,7 @@ async fn v1_update_cycle(
         return Err(ApiError::bad("Archived cycle cannot be edited"));
     }
 
-    let completed = cur.1.is_some_and(|e| e < Utc::now());
+    let completed = cur.2.is_some_and(|e| e < Utc::now());
     let only_sort = completed && b.get("sort_order").is_some();
     if completed && !only_sort {
         return Err(ApiError::bad(
@@ -1010,10 +1033,23 @@ async fn v1_update_cycle(
     {
         return Err(ApiError::bad("Start date cannot exceed end date"));
     }
+    if has_start || has_end {
+        let eff_start = if has_start {
+            start.as_deref().and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        } else {
+            cur.1.map(|d| d.date_naive())
+        };
+        let eff_end = if has_end {
+            end.as_deref().and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        } else {
+            cur.2.map(|d| d.date_naive())
+        };
+        validate_date_range(eff_start, eff_end)?;
+    }
 
     if let Some(ext_id) = s(&b, "external_id") {
-        let ext_src = s(&b, "external_source").or(cur.3.as_deref());
-        if cur.2.as_deref() != Some(ext_id) {
+        let ext_src = s(&b, "external_source").or(cur.4.as_deref());
+        if cur.3.as_deref() != Some(ext_id) {
             let conflict: Option<Uuid> = sqlx::query_scalar(
                 "SELECT id FROM cycles WHERE project_id=$1 AND workspace_id=$2 AND external_id=$3 AND external_source=$4 AND deleted_at IS NULL AND id <> $5"
             )
@@ -1163,12 +1199,16 @@ async fn v1_archived_cycles(
     let p = require_project(&st.db, &user, &slug, pid).await?;
     p.require(&[ADMIN, MEMBER, GUEST])?;
     let rows: Vec<Value> = sqlx::query_scalar(&format!(
-        "SELECT {CYCLE_DETAIL_JSON} FROM cycles c {CYCLE_COUNTS_FROM}
+        "SELECT {sel} FROM cycles c {from}
          WHERE c.project_id=$1 AND c.workspace_id=$2 AND c.deleted_at IS NULL AND c.archived_at IS NOT NULL
-         ORDER BY c.created_at DESC, c.id"
+         ORDER BY c.created_at DESC, c.id",
+        sel = cycle_detail_json("$3"),
+        from = cycle_counts_from("$3", "$4"),
     ))
     .bind(pid)
     .bind(p.workspace_id())
+    .bind(p.restricted_guest())
+    .bind(user.id)
     .fetch_all(&st.db)
     .await?;
     paginate(rows, &q)
@@ -1459,18 +1499,23 @@ const MODULE_LITE_JSON: &str = "(to_jsonb(m)-'workspace_id'-'project_id'-'lead_i
 
 const MODULE_DETAIL_JSON: &str = "(to_jsonb(m)-'workspace_id'-'project_id'-'lead_id'-'created_by_id'-'updated_by_id'-'deleted_at') || jsonb_build_object('workspace',m.workspace_id,'project',m.project_id,'lead',m.lead_id,'created_by',m.created_by_id,'updated_by',m.updated_by_id,'members',COALESCE((SELECT jsonb_agg(mm.member_id) FROM module_members mm WHERE mm.module_id=m.id AND mm.deleted_at IS NULL),'[]'::jsonb),'total_issues',COALESCE(k.total,0),'completed_issues',COALESCE(k.completed,0),'cancelled_issues',COALESCE(k.cancelled,0),'started_issues',COALESCE(k.started,0),'unstarted_issues',COALESCE(k.unstarted,0),'backlog_issues',COALESCE(k.backlog,0))";
 
-const MODULE_COUNTS_FROM: &str = "LEFT JOIN LATERAL (
-    SELECT count(DISTINCT mi.issue_id) AS total,
-        count(DISTINCT mi.issue_id) FILTER (WHERE s.group = 'backlog') AS backlog,
-        count(DISTINCT mi.issue_id) FILTER (WHERE s.group = 'unstarted') AS unstarted,
-        count(DISTINCT mi.issue_id) FILTER (WHERE s.group = 'started') AS started,
-        count(DISTINCT mi.issue_id) FILTER (WHERE s.group = 'completed') AS completed,
-        count(DISTINCT mi.issue_id) FILTER (WHERE s.group = 'cancelled') AS cancelled
-    FROM module_issues mi
-    JOIN issues i ON i.id = mi.issue_id AND i.deleted_at IS NULL AND i.archived_at IS NULL AND NOT i.is_draft
-    LEFT JOIN states s ON s.id = i.state_id
-    WHERE mi.module_id = m.id AND mi.deleted_at IS NULL
-) k ON true";
+fn module_counts_from(restricted_param: &str, user_param: &str) -> String {
+    format!(
+        "LEFT JOIN LATERAL (
+            SELECT count(DISTINCT mi.issue_id) AS total,
+                count(DISTINCT mi.issue_id) FILTER (WHERE s.group = 'backlog') AS backlog,
+                count(DISTINCT mi.issue_id) FILTER (WHERE s.group = 'unstarted') AS unstarted,
+                count(DISTINCT mi.issue_id) FILTER (WHERE s.group = 'started') AS started,
+                count(DISTINCT mi.issue_id) FILTER (WHERE s.group = 'completed') AS completed,
+                count(DISTINCT mi.issue_id) FILTER (WHERE s.group = 'cancelled') AS cancelled
+            FROM module_issues mi
+            JOIN issues i ON i.id = mi.issue_id AND i.deleted_at IS NULL AND i.archived_at IS NULL AND NOT i.is_draft
+                AND (NOT {restricted_param} OR i.created_by_id = {user_param})
+            LEFT JOIN states s ON s.id = i.state_id
+            WHERE mi.module_id = m.id AND mi.deleted_at IS NULL
+        ) k ON true"
+    )
+}
 
 const MODULE_ISSUE_JSON: &str = "(to_jsonb(mi)-'workspace_id'-'project_id'-'module_id'-'issue_id'-'created_by_id'-'updated_by_id'-'deleted_at') || jsonb_build_object('workspace',mi.workspace_id,'project',mi.project_id,'module',mi.module_id,'issue',mi.issue_id,'created_by',mi.created_by_id,'updated_by',mi.updated_by_id,'sub_issues_count',(SELECT count(*) FROM issues sub WHERE sub.parent_id=mi.issue_id AND sub.deleted_at IS NULL AND sub.archived_at IS NULL AND NOT sub.is_draft))";
 
@@ -1506,14 +1551,17 @@ async fn v1_modules(
     p.require(&[ADMIN, MEMBER, GUEST])?;
     let order = module_order_sql(q.get("order_by").map(String::as_str));
     let rows: Vec<Value> = sqlx::query_scalar(&format!(
-        "SELECT {MODULE_DETAIL_JSON} FROM modules m {MODULE_COUNTS_FROM}
+        "SELECT {MODULE_DETAIL_JSON} FROM modules m {from}
          JOIN projects p ON p.id = m.project_id AND p.workspace_id = m.workspace_id
          WHERE m.project_id = $1 AND m.workspace_id = $2 AND m.deleted_at IS NULL AND m.archived_at IS NULL
            AND p.deleted_at IS NULL AND p.archived_at IS NULL
-         ORDER BY {order}"
+         ORDER BY {order}",
+        from = module_counts_from("$3", "$4"),
     ))
     .bind(pid)
     .bind(p.workspace_id())
+    .bind(p.restricted_guest())
+    .bind(user.id)
     .fetch_all(&st.db)
     .await?;
     paginate(rows, &q)
@@ -1551,12 +1599,15 @@ async fn v1_module(
     p.require(&[ADMIN, MEMBER, GUEST])?;
     json_row(
         sqlx::query_scalar(&format!(
-            "SELECT {MODULE_DETAIL_JSON} FROM modules m {MODULE_COUNTS_FROM}
-             WHERE m.id = $1 AND m.project_id = $2 AND m.workspace_id = $3 AND m.deleted_at IS NULL AND m.archived_at IS NULL"
+            "SELECT {MODULE_DETAIL_JSON} FROM modules m {from}
+             WHERE m.id = $1 AND m.project_id = $2 AND m.workspace_id = $3 AND m.deleted_at IS NULL AND m.archived_at IS NULL",
+            from = module_counts_from("$4", "$5"),
         ))
         .bind(mid)
         .bind(pid)
-        .bind(p.workspace_id()),
+        .bind(p.workspace_id())
+        .bind(p.restricted_guest())
+        .bind(user.id),
         &st.db,
     )
     .await
@@ -1619,6 +1670,10 @@ async fn v1_create_module(
     {
         return Err(ApiError::bad("Start date cannot exceed target date"));
     }
+    validate_date_range(
+        start.as_deref().and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()),
+        target.as_deref().and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()),
+    )?;
 
     let lead_id = b
         .get("lead")
@@ -1680,8 +1735,16 @@ async fn v1_update_module(
     let p = require_project(&st.db, &user, &slug, pid).await?;
     p.require(&[ADMIN, MEMBER])?;
 
-    let cur: (Option<DateTime<Utc>>, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT m.archived_at, m.name, m.external_id, m.external_source FROM modules m
+    type ModuleUpdateRow = (
+        Option<DateTime<Utc>>,
+        Option<NaiveDate>,
+        Option<NaiveDate>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let cur: ModuleUpdateRow = sqlx::query_as(
+        "SELECT m.archived_at, m.start_date, m.target_date, m.name, m.external_id, m.external_source FROM modules m
          WHERE m.id = $1 AND m.project_id = $2 AND m.workspace_id = $3 AND m.deleted_at IS NULL",
     )
     .bind(mid)
@@ -1699,7 +1762,7 @@ async fn v1_update_module(
         if n.is_empty() || n.len() > 255 {
             return Err(ApiError::bad("Invalid name"));
         }
-        if Some(n) != cur.1.as_deref() {
+        if Some(n) != cur.3.as_deref() {
             let dup: Option<Uuid> = sqlx::query_scalar(
                 "SELECT id FROM modules WHERE name = $1 AND project_id = $2 AND workspace_id = $3 AND deleted_at IS NULL AND id <> $4"
             )
@@ -1711,8 +1774,8 @@ async fn v1_update_module(
     }
 
     if let Some(ext_id) = s(&b, "external_id") {
-        let ext_src = s(&b, "external_source").or(cur.3.as_deref());
-        if cur.2.as_deref() != Some(ext_id) {
+        let ext_src = s(&b, "external_source").or(cur.5.as_deref());
+        if cur.4.as_deref() != Some(ext_id) {
             let conflict: Option<Uuid> = sqlx::query_scalar(
                 "SELECT id FROM modules WHERE project_id=$1 AND workspace_id=$2 AND external_id=$3 AND external_source=$4 AND deleted_at IS NULL AND id <> $5"
             )
@@ -1739,6 +1802,19 @@ async fn v1_update_module(
         && s > e
     {
         return Err(ApiError::bad("Start date cannot exceed target date"));
+    }
+    if has_start || has_target {
+        let eff_start = if has_start {
+            start.as_deref().and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        } else {
+            cur.1
+        };
+        let eff_target = if has_target {
+            target.as_deref().and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+        } else {
+            cur.2
+        };
+        validate_date_range(eff_start, eff_target)?;
     }
 
     let has_lead = b.get("lead").is_some();
@@ -1896,12 +1972,15 @@ async fn v1_archived_modules(
     let p = require_project(&st.db, &user, &slug, pid).await?;
     p.require(&[ADMIN, MEMBER, GUEST])?;
     let rows: Vec<Value> = sqlx::query_scalar(&format!(
-        "SELECT {MODULE_DETAIL_JSON} FROM modules m {MODULE_COUNTS_FROM}
+        "SELECT {MODULE_DETAIL_JSON} FROM modules m {from}
          WHERE m.project_id=$1 AND m.workspace_id=$2 AND m.deleted_at IS NULL AND m.archived_at IS NOT NULL
-         ORDER BY m.created_at DESC, m.id"
+         ORDER BY m.created_at DESC, m.id",
+        from = module_counts_from("$3", "$4"),
     ))
     .bind(pid)
     .bind(p.workspace_id())
+    .bind(p.restricted_guest())
+    .bind(user.id)
     .fetch_all(&st.db)
     .await?;
     paginate(rows, &q)

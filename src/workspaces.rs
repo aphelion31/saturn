@@ -727,7 +727,7 @@ pub async fn create_workspace(
 // ---- invitations ----
 
 const INVITE_JSON: &str = "jsonb_build_object('id', i.id, 'email', i.email, 'role', i.role, 'accepted', i.accepted,
-    'responded_at', i.responded_at, 'message', i.message, 'created_at', i.created_at, 'updated_at', i.updated_at,
+    'responded_at', i.responded_at, 'created_at', i.created_at, 'updated_at', i.updated_at,
     'created_by', i.created_by_id, 'updated_by', i.updated_by_id, 'deleted_at', i.deleted_at,
     'workspace', jsonb_build_object('id', w.id, 'name', w.name, 'slug', w.slug, 'logo', w.logo,
         'owner', w.owner_id, 'logo_url', NULLIF(w.logo, '')))";
@@ -917,7 +917,7 @@ async fn invite_public(State(st): State<AppState>, Path((slug, pk)): Path<(Strin
     json_row(
         sqlx::query_scalar(
             "SELECT jsonb_build_object('id', i.id, 'email', i.email, 'role', i.role, 'accepted', i.accepted,
-                'responded_at', i.responded_at, 'message', i.message, 'created_at', i.created_at, 'updated_at', i.updated_at,
+                'responded_at', i.responded_at, 'created_at', i.created_at, 'updated_at', i.updated_at,
                 'workspace', jsonb_build_object('id', w.id, 'name', w.name, 'slug', w.slug, 'logo', w.logo))
              FROM workspace_member_invites i JOIN workspaces w ON w.id = i.workspace_id
              WHERE i.id = $1 AND w.slug = $2 AND i.deleted_at IS NULL",
@@ -1380,63 +1380,82 @@ async fn user_stats(
     State(st): State<AppState>,
     user: CurrentUser,
     Path((slug, target)): Path<(String, Uuid)>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
     let ws = require_workspace(&st.db, &user, &slug).await?;
     ws.require(&[ADMIN, MEMBER, GUEST])?;
-    let counts: (i64, i64, i64, i64, i64) = sqlx::query_as(&format!(
+    let mut base = crate::workitems::Base::new(
+        format!("i.workspace_id = $3 AND {} AND {VISIBLE_ISSUE}", crate::workitems::ACTIVE),
+        vec![
+            crate::workitems::Arg::Uuid(user.id),
+            crate::workitems::Arg::Uuid(target),
+            crate::workitems::Arg::Uuid(ws.workspace_id),
+        ],
+    );
+    crate::workitems::apply_filters(&mut base, &q);
+    macro_rules! bind_args {
+        ($query:expr, $args:expr) => {{
+            let mut qq = $query;
+            for a in $args {
+                qq = match a {
+                    crate::workitems::Arg::Uuid(v) => qq.bind(v),
+                    crate::workitems::Arg::Uuids(v) => qq.bind(v),
+                    crate::workitems::Arg::Text(v) => qq.bind(v),
+                    crate::workitems::Arg::Texts(v) => qq.bind(v),
+                    crate::workitems::Arg::Bool(v) => qq.bind(v),
+                };
+            }
+            qq
+        }};
+    }
+    let counts_sql = format!(
         "SELECT
             count(*) FILTER (WHERE i.created_by_id = $2),
-            count(*) FILTER (WHERE EXISTS (SELECT 1 FROM issue_assignees a WHERE a.issue_id = i.id AND a.assignee_id = $2)),
-            count(*) FILTER (WHERE i.completed_at IS NOT NULL AND EXISTS (SELECT 1 FROM issue_assignees a WHERE a.issue_id = i.id AND a.assignee_id = $2)),
-            count(*) FILTER (WHERE s.\"group\" IN ('backlog','unstarted','started') AND EXISTS (SELECT 1 FROM issue_assignees a WHERE a.issue_id = i.id AND a.assignee_id = $2)),
-            count(*) FILTER (WHERE EXISTS (SELECT 1 FROM issue_subscribers sb WHERE sb.issue_id = i.id AND sb.subscriber_id = $2))
+            count(*) FILTER (WHERE EXISTS (SELECT 1 FROM issue_assignees a WHERE a.issue_id = i.id AND a.assignee_id = $2 AND a.deleted_at IS NULL)),
+            count(*) FILTER (WHERE i.completed_at IS NOT NULL AND EXISTS (SELECT 1 FROM issue_assignees a WHERE a.issue_id = i.id AND a.assignee_id = $2 AND a.deleted_at IS NULL)),
+            count(*) FILTER (WHERE s.\"group\" IN ('backlog','unstarted','started') AND EXISTS (SELECT 1 FROM issue_assignees a WHERE a.issue_id = i.id AND a.assignee_id = $2 AND a.deleted_at IS NULL)),
+            count(*) FILTER (WHERE EXISTS (SELECT 1 FROM issue_subscribers sb WHERE sb.issue_id = i.id AND sb.subscriber_id = $2 AND sb.deleted_at IS NULL))
          FROM issues i LEFT JOIN states s ON s.id = i.state_id
-         WHERE i.workspace_id = $3 AND i.deleted_at IS NULL AND i.archived_at IS NULL AND NOT i.is_draft AND {VISIBLE_ISSUE}"
-    ))
-    .bind(user.id)
-    .bind(target)
-    .bind(ws.workspace_id)
-    .fetch_one(&st.db)
-    .await?;
+         WHERE {}",
+        base.sql
+    );
+    let counts: (i64, i64, i64, i64, i64) = bind_args!(sqlx::query_as(&counts_sql), &base.args)
+        .fetch_one(&st.db)
+        .await?;
     // Plane's profile overview maps over state_distribution, so a missing key crashes the page.
     const ASSIGNED: &str = "EXISTS (SELECT 1 FROM issue_assignees a WHERE a.issue_id = i.id AND a.assignee_id = $2
         AND a.deleted_at IS NULL)";
-    const BASE: &str = "i.workspace_id = $3 AND i.deleted_at IS NULL AND i.archived_at IS NULL AND NOT i.is_draft";
-    let dist: (Value, Value) = sqlx::query_as(&format!(
+    let dist_sql = format!(
         "SELECT
            COALESCE((SELECT jsonb_agg(jsonb_build_object('state_group', g, 'state_count', n) ORDER BY g)
              FROM (SELECT s.\"group\" AS g, count(*) AS n FROM issues i JOIN states s ON s.id = i.state_id
-                   WHERE {BASE} AND {VISIBLE_ISSUE} AND {ASSIGNED} GROUP BY s.\"group\") x), '[]'::jsonb),
+                   WHERE {} AND {ASSIGNED} GROUP BY s.\"group\") x), '[]'::jsonb),
            COALESCE((SELECT jsonb_agg(jsonb_build_object('priority', p, 'priority_count', n)
                  ORDER BY array_position(ARRAY['urgent','high','medium','low','none'], p))
              FROM (SELECT i.priority AS p, count(*) AS n FROM issues i
-                   WHERE {BASE} AND {VISIBLE_ISSUE} AND {ASSIGNED} GROUP BY i.priority) x), '[]'::jsonb)"
-    ))
-    .bind(user.id)
-    .bind(target)
-    .bind(ws.workspace_id)
-    .fetch_one(&st.db)
-    .await?;
+                   WHERE {} AND {ASSIGNED} GROUP BY i.priority) x), '[]'::jsonb)",
+        base.sql, base.sql
+    );
+    let dist: (Value, Value) = bind_args!(sqlx::query_as(&dist_sql), &base.args)
+        .fetch_one(&st.db)
+        .await?;
     let cycles = |when: &'static str| {
         format!(
             "SELECT COALESCE(jsonb_agg(DISTINCT jsonb_build_object('cycle__name', c.name, 'cycle__id', c.id,
                  'cycle__project_id', c.project_id)), '[]'::jsonb)
              FROM cycle_issues ci JOIN cycles c ON c.id = ci.cycle_id AND c.project_id = ci.project_id
              JOIN issues i ON i.id = ci.issue_id
-             WHERE {BASE} AND ci.deleted_at IS NULL AND c.deleted_at IS NULL AND {VISIBLE_ISSUE} AND {ASSIGNED}
-               AND {when}"
+             WHERE {} AND ci.deleted_at IS NULL AND c.deleted_at IS NULL AND {ASSIGNED}
+               AND {when}",
+            base.sql
         )
     };
-    let present: Value = sqlx::query_scalar(&cycles("c.start_date < now() AND c.end_date > now()"))
-        .bind(user.id)
-        .bind(target)
-        .bind(ws.workspace_id)
+    let present_sql = cycles("c.start_date < now() AND c.end_date > now()");
+    let present: Value = bind_args!(sqlx::query_scalar(&present_sql), &base.args)
         .fetch_one(&st.db)
         .await?;
-    let upcoming: Value = sqlx::query_scalar(&cycles("c.start_date > now()"))
-        .bind(user.id)
-        .bind(target)
-        .bind(ws.workspace_id)
+    let upcoming_sql = cycles("c.start_date > now()");
+    let upcoming: Value = bind_args!(sqlx::query_scalar(&upcoming_sql), &base.args)
         .fetch_one(&st.db)
         .await?;
     Ok(Json(json!({

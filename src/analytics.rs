@@ -231,13 +231,13 @@ async fn project_advance_analytics(
     let mut base = advance_issue_base(ws.workspace_id, user.id, &q, Some(project_id));
     if let Some(c) = qv(&q, "cycle_id").and_then(|c| Uuid::parse_str(c).ok()) {
         base.and(
-            "EXISTS (SELECT 1 FROM cycle_issues ci WHERE ci.issue_id = i.id AND ci.cycle_id = {} AND ci.deleted_at IS NULL)",
+            "EXISTS (SELECT 1 FROM cycle_issues ci WHERE ci.issue_id = i.id AND ci.project_id = i.project_id AND ci.cycle_id = {} AND ci.deleted_at IS NULL)",
             Arg::Uuid(c),
         );
     }
     if let Some(m) = qv(&q, "module_id").and_then(|m| Uuid::parse_str(m).ok()) {
         base.and(
-            "EXISTS (SELECT 1 FROM module_issues mi WHERE mi.issue_id = i.id AND mi.module_id = {} AND mi.deleted_at IS NULL)",
+            "EXISTS (SELECT 1 FROM module_issues mi WHERE mi.issue_id = i.id AND mi.project_id = i.project_id AND mi.module_id = {} AND mi.deleted_at IS NULL)",
             Arg::Uuid(m),
         );
     }
@@ -464,13 +464,13 @@ async fn project_advance_stats(
             let mut base = advance_issue_base(ws.workspace_id, user.id, &q, Some(project_id));
             if let Some(c) = qv(&q, "cycle_id").and_then(|c| Uuid::parse_str(c).ok()) {
                 base.and(
-                    "EXISTS (SELECT 1 FROM cycle_issues ci WHERE ci.issue_id = i.id AND ci.cycle_id = {} AND ci.deleted_at IS NULL)",
+                    "EXISTS (SELECT 1 FROM cycle_issues ci WHERE ci.issue_id = i.id AND ci.project_id = i.project_id AND ci.cycle_id = {} AND ci.deleted_at IS NULL)",
                     Arg::Uuid(c),
                 );
             }
             if let Some(m) = qv(&q, "module_id").and_then(|m| Uuid::parse_str(m).ok()) {
                 base.and(
-                    "EXISTS (SELECT 1 FROM module_issues mi WHERE mi.issue_id = i.id AND mi.module_id = {} AND mi.deleted_at IS NULL)",
+                    "EXISTS (SELECT 1 FROM module_issues mi WHERE mi.issue_id = i.id AND mi.project_id = i.project_id AND mi.module_id = {} AND mi.deleted_at IS NULL)",
                     Arg::Uuid(m),
                 );
             }
@@ -556,13 +556,13 @@ async fn project_advance_charts(
     let module_id = qv(&q, "module_id").and_then(|m| Uuid::parse_str(m).ok());
     if let Some(c) = cycle_id {
         base.and(
-            "EXISTS (SELECT 1 FROM cycle_issues ci WHERE ci.issue_id = i.id AND ci.cycle_id = {} AND ci.deleted_at IS NULL)",
+            "EXISTS (SELECT 1 FROM cycle_issues ci WHERE ci.issue_id = i.id AND ci.project_id = i.project_id AND ci.cycle_id = {} AND ci.deleted_at IS NULL)",
             Arg::Uuid(c),
         );
     }
     if let Some(m) = module_id {
         base.and(
-            "EXISTS (SELECT 1 FROM module_issues mi WHERE mi.issue_id = i.id AND mi.module_id = {} AND mi.deleted_at IS NULL)",
+            "EXISTS (SELECT 1 FROM module_issues mi WHERE mi.issue_id = i.id AND mi.project_id = i.project_id AND mi.module_id = {} AND mi.deleted_at IS NULL)",
             Arg::Uuid(m),
         );
     }
@@ -766,6 +766,7 @@ async fn daily_completion_chart(db: &sqlx::PgPool, base: &Base, start: NaiveDate
         stats_map.insert(d, (created_c, completed_c));
     }
 
+    let end = clamp_end_date(start, end);
     let mut data = Vec::new();
     let mut cur = start;
     while cur <= end {
