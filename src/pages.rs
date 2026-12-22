@@ -499,7 +499,7 @@ async fn duplicate(
 /// Active collaborative page rooms, synchronized across multiple Saturn processes via PostgreSQL LISTEN/NOTIFY.
 const ROOM_SYNC_CHANNEL: &str = "saturn_live_room";
 const ROOM_NOTIFY_MAX_BYTES: usize = 7500;
-const MSG_BROADCAST_STATELESS: u32 = 6;
+const MSG_BROADCAST_STATELESS: usize = 6;
 /// Largest frame any collaboration socket may send (Plane `WS_MAX_PAYLOAD_BYTES`).
 const LIVE_MAX_MESSAGE_BYTES: usize = 10 * 1024 * 1024;
 /// SECU-309: largest frame a socket may send before its handshake authenticates it (Plane
