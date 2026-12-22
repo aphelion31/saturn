@@ -70,8 +70,8 @@ GS_I1=$(field '.id')
 GS_I2=$(curl -fsS -b "$jar" -H 'content-type: application/json' -d '{"name":"GuestOwnCycleIssue"}' "$BASE/api/workspaces/$SLUG/projects/$PROJECT/issues/" | jq -r '.id')
 psql "$DB_CYC" -X -q -c "UPDATE issues SET created_by_id = '$CYC_GST_UID' WHERE id = '$GS_I2'"
 call POST "$C/$GS_CYC/cycle-issues/" '{"issues":["'"$GS_I1"'","'"$GS_I2"'"]}'
-gst_cyc=$(curl -fsS -H "X-Api-Key: $CYC_GST_TOK" "$BASE$C/$GS_CYC/")
-jq -e '.total_issues == 1 and .progress_snapshot == {}' <<<"$gst_cyc" >/dev/null \
+gst_cyc=$(curl -fsS -H "X-Api-Key: $CYC_GST_TOK" "$BASE$C/")
+jq -e --arg id "$GS_CYC" 'any(.[]; .id == $id and .total_issues == 1 and .progress_snapshot == {})' <<<"$gst_cyc" >/dev/null \
   || { echo "✖ Plane #10721: restricted guest cycle response leaked counts/snapshot: $gst_cyc" >&2; exit 1; }
 call DELETE "/api/workspaces/$SLUG/projects/$PROJECT/issues/$GS_I1/"
 call DELETE "/api/workspaces/$SLUG/projects/$PROJECT/issues/$GS_I2/"

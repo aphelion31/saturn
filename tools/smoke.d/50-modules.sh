@@ -61,8 +61,8 @@ GS_MI1=$(field '.id')
 GS_MI2=$(curl -fsS -b "$jar" -H 'content-type: application/json' -d '{"name":"GuestOwnModIssue"}' "$BASE/api/workspaces/$SLUG/projects/$PROJECT/issues/" | jq -r '.id')
 psql "$DB_MOD" -X -q -c "UPDATE issues SET created_by_id = '$MOD_GST_UID' WHERE id = '$GS_MI2'"
 call POST "$M/$GS_MOD/issues/" '{"issues":["'"$GS_MI1"'","'"$GS_MI2"'"]}'
-gst_mod=$(curl -fsS -H "X-Api-Key: $MOD_GST_TOK" "$BASE$M/$GS_MOD/")
-jq -e '.total_issues == 1' <<<"$gst_mod" >/dev/null \
+gst_mod=$(curl -fsS -H "X-Api-Key: $MOD_GST_TOK" "$BASE$M/")
+jq -e --arg id "$GS_MOD" 'any(.[]; .id == $id and .total_issues == 1)' <<<"$gst_mod" >/dev/null \
   || { echo "✖ Plane #10721: restricted guest module response leaked counts: $gst_mod" >&2; exit 1; }
 call DELETE "/api/workspaces/$SLUG/projects/$PROJECT/issues/$GS_MI1/"
 call DELETE "/api/workspaces/$SLUG/projects/$PROJECT/issues/$GS_MI2/"

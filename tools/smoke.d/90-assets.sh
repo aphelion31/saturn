@@ -235,9 +235,14 @@ if [ -n "${ISSUE_ID:-}" ]; then
     at AS (INSERT INTO api_tokens (id, token, label, user_type, user_id, workspace_id, is_active, created_at, updated_at) SELECT gen_random_uuid(), :'tok', 'dupmem', 0, u.id, :'ws', true, now(), now() FROM u)
     SELECT id FROM u
   " | head -1)
-  DUP_SRC=$(curl -fsS -H "X-Api-Key: $DUP_TOK" -H 'content-type: application/json' \
+  DUP_JSON=$(curl -fsS -H "X-Api-Key: $DUP_TOK" -H 'content-type: application/json' \
     -d '{"name":"dup.txt","type":"text/plain","size":4,"entity_type":"ISSUE_DESCRIPTION"}' \
-    "$BASE/api/assets/v2/workspaces/$SLUG/projects/$PROJECT/" | jq -r '.asset_id')
+    "$BASE/api/assets/v2/workspaces/$SLUG/projects/$PROJECT/")
+  DUP_SRC=$(jq -r '.asset_id' <<<"$DUP_JSON")
+  DUP_UP_TOK=$(jq -r '.upload_data.fields.token' <<<"$DUP_JSON")
+  curl -fsS -o /dev/null -F "token=$DUP_UP_TOK" -F "file=@-;filename=dup.txt" "$BASE/api/assets/v2/upload/$DUP_SRC/" <<< "dup"
+  curl -fsS -o /dev/null -X PATCH -H "X-Api-Key: $DUP_TOK" -H 'content-type: application/json' -d '{}' \
+    "$BASE/api/assets/v2/workspaces/$SLUG/projects/$PROJECT/$DUP_SRC/"
   for i in 1 2 3 4 5; do
     dcode=$(curl -s -H "X-Api-Key: $DUP_TOK" -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' \
       -d '{"entity_type":"ISSUE_DESCRIPTION"}' "$BASE/api/assets/v2/workspaces/$SLUG/duplicate-assets/$DUP_SRC/")
