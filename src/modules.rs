@@ -110,21 +110,25 @@ fn module_json(fav_expr: &str) -> String {
 
 /// Per-module issue counts and estimate sums over active work items (Plane's `issue_objects`).
 /// Joins as `LEFT JOIN LATERAL (...) c ON true`, one aggregate pass per module.
-const COUNTS: &str = "LEFT JOIN LATERAL (
-    SELECT count(*) AS total_issues,
-           count(*) FILTER (WHERE s.group = 'cancelled') AS cancelled_issues,
-           count(*) FILTER (WHERE s.group = 'completed') AS completed_issues,
-           count(*) FILTER (WHERE s.group = 'started') AS started_issues,
-           count(*) FILTER (WHERE s.group = 'unstarted') AS unstarted_issues,
-           count(*) FILTER (WHERE s.group = 'backlog') AS backlog_issues,
-           COALESCE(sum(CASE WHEN ep.value ~ '^ *([0-9]+\\.?[0-9]*|\\.[0-9]+) *$' THEN ep.value::float8 END) FILTER (WHERE ep.id IS NOT NULL), 0)::float8 AS total_ep,
-           COALESCE(sum(CASE WHEN ep.value ~ '^ *([0-9]+\\.?[0-9]*|\\.[0-9]+) *$' THEN ep.value::float8 END) FILTER (WHERE s.group = 'completed'), 0)::float8 AS completed_ep
-    FROM module_issues mi
-    JOIN issues i ON i.id = mi.issue_id AND i.workspace_id = m.workspace_id AND i.project_id = m.project_id AND i.deleted_at IS NULL AND i.archived_at IS NULL AND NOT i.is_draft
-    LEFT JOIN states s ON s.id = i.state_id AND s.workspace_id = m.workspace_id AND s.project_id = m.project_id AND s.deleted_at IS NULL
-    LEFT JOIN estimate_points ep ON ep.id = i.estimate_point_id AND ep.workspace_id = m.workspace_id AND ep.project_id = m.project_id AND ep.deleted_at IS NULL
-    WHERE mi.module_id = m.id AND mi.workspace_id = m.workspace_id AND mi.project_id = m.project_id AND mi.deleted_at IS NULL
-) c ON true";
+fn module_counts(visible_sql: &str) -> String {
+    format!(
+        "LEFT JOIN LATERAL (
+            SELECT count(*) AS total_issues,
+                   count(*) FILTER (WHERE s.group = 'cancelled') AS cancelled_issues,
+                   count(*) FILTER (WHERE s.group = 'completed') AS completed_issues,
+                   count(*) FILTER (WHERE s.group = 'started') AS started_issues,
+                   count(*) FILTER (WHERE s.group = 'unstarted') AS unstarted_issues,
+                   count(*) FILTER (WHERE s.group = 'backlog') AS backlog_issues,
+                   COALESCE(sum(CASE WHEN ep.value ~ '^ *([0-9]+\\.?[0-9]*|\\.[0-9]+) *$' THEN ep.value::float8 END) FILTER (WHERE ep.id IS NOT NULL), 0)::float8 AS total_ep,
+                   COALESCE(sum(CASE WHEN ep.value ~ '^ *([0-9]+\\.?[0-9]*|\\.[0-9]+) *$' THEN ep.value::float8 END) FILTER (WHERE s.group = 'completed'), 0)::float8 AS completed_ep
+            FROM module_issues mi
+            JOIN issues i ON i.id = mi.issue_id AND i.workspace_id = m.workspace_id AND i.project_id = m.project_id AND i.deleted_at IS NULL AND i.archived_at IS NULL AND NOT i.is_draft {visible_sql}
+            LEFT JOIN states s ON s.id = i.state_id AND s.workspace_id = m.workspace_id AND s.project_id = m.project_id AND s.deleted_at IS NULL
+            LEFT JOIN estimate_points ep ON ep.id = i.estimate_point_id AND ep.workspace_id = m.workspace_id AND ep.project_id = m.project_id AND ep.deleted_at IS NULL
+            WHERE mi.module_id = m.id AND mi.workspace_id = m.workspace_id AND mi.project_id = m.project_id AND mi.deleted_at IS NULL
+        ) c ON true"
+    )
+}
 
 /// Favorite flag for `user` on module `m` (user_favorites rows are soft-deleted in Plane).
 fn fav(user_param: &str) -> String {
@@ -135,7 +139,14 @@ fn fav(user_param: &str) -> String {
 }
 
 pub(crate) fn module_select(user_param: &str) -> String {
-    format!("SELECT {} FROM modules m {COUNTS}", module_json(&fav(user_param)))
+    let counts = module_counts("");
+    format!("SELECT {} FROM modules m {counts}", module_json(&fav(user_param)))
+}
+
+fn module_select_scoped(user_param: &str, restricted_param: &str) -> String {
+    let vis = format!("AND (NOT {restricted_param} OR i.created_by_id = {user_param})");
+    let counts = module_counts(&vis);
+    format!("SELECT {} FROM modules m {counts}", module_json(&fav(user_param)))
 }
 
 /// 404 unless the module exists in this workspace and project and is not soft-deleted.
@@ -208,15 +219,15 @@ async fn list(
     p.require(&[ADMIN, MEMBER, GUEST])?;
     json_rows(
         sqlx::query_scalar(&format!(
-            "SELECT {} FROM modules m {COUNTS}
-             WHERE m.project_id = $2 AND m.workspace_id = $3 AND m.archived_at IS NULL AND m.deleted_at IS NULL
+            "{} WHERE m.project_id = $2 AND m.workspace_id = $3 AND m.archived_at IS NULL AND m.deleted_at IS NULL
              ORDER BY {} DESC, m.created_at DESC",
-            module_json(&fav("$1")),
+            module_select_scoped("$1", "$4"),
             fav("$1"),
         ))
         .bind(user.id)
         .bind(project_id)
-        .bind(p.workspace_id()),
+        .bind(p.workspace_id())
+        .bind(p.restricted_guest()),
         &st.db,
     )
     .await
@@ -249,6 +260,10 @@ async fn create(
             json!({"non_field_errors": ["Start date cannot exceed target date"]}),
         ));
     }
+    validate_date_range(
+        start.and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()),
+        target.and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()),
+    )?;
     let (taken,): (bool,) = sqlx::query_as(
         "SELECT EXISTS (SELECT 1 FROM modules WHERE name = $1 AND project_id = $2 AND deleted_at IS NULL)",
     )
@@ -345,9 +360,12 @@ async fn retrieve(
     .await?;
     let sub: (i64,) = sqlx::query_as(
         "SELECT count(*) FROM issues i JOIN module_issues mi ON mi.issue_id = i.id AND mi.deleted_at IS NULL
-         WHERE mi.module_id = $1 AND i.parent_id IS NOT NULL AND i.deleted_at IS NULL",
+         WHERE mi.module_id = $1 AND i.parent_id IS NOT NULL AND i.deleted_at IS NULL
+           AND (NOT $2 OR i.created_by_id = $3)",
     )
     .bind(pk)
+    .bind(p.restricted_guest())
+    .bind(user.id)
     .fetch_one(&st.db)
     .await?;
     let obj = v.as_object_mut().ok_or_else(ApiError::not_found)?;
@@ -370,17 +388,42 @@ async fn update(
     let p = require_project(&st.db, &user, &slug, project_id).await?;
     p.require(&[ADMIN, MEMBER])?;
     let webhook_before = crate::webhook_out::model_data(&st.db, "module", pk, p.workspace_id()).await?;
-    let (archived,): (bool,) = sqlx::query_as(
-        "SELECT archived_at IS NOT NULL FROM modules WHERE id = $1 AND project_id = $2 AND workspace_id = $3 AND deleted_at IS NULL",
-    )
-    .bind(pk)
-    .bind(project_id)
-    .bind(p.workspace_id())
-    .fetch_optional(&st.db)
-    .await?
-    .ok_or_else(module_not_found)?;
+    let (archived, old_start, old_target): (bool, Option<chrono::NaiveDate>, Option<chrono::NaiveDate>) =
+        sqlx::query_as(
+            "SELECT archived_at IS NOT NULL, start_date, target_date FROM modules WHERE id = $1 AND project_id = $2 AND workspace_id = $3 AND deleted_at IS NULL",
+        )
+        .bind(pk)
+        .bind(project_id)
+        .bind(p.workspace_id())
+        .fetch_optional(&st.db)
+        .await?
+        .ok_or_else(module_not_found)?;
     if archived {
         return Err(ApiError::bad("Archived module cannot be updated"));
+    }
+    if b.get("start_date").is_some() || b.get("target_date").is_some() {
+        let eff_start = match b.get("start_date") {
+            None => old_start,
+            Some(Value::Null) => None,
+            Some(Value::String(v)) if v.is_empty() => None,
+            Some(Value::String(v)) => chrono::NaiveDate::parse_from_str(v.get(..10).unwrap_or(v), "%Y-%m-%d").ok(),
+            Some(_) => None,
+        };
+        let eff_target = match b.get("target_date") {
+            None => old_target,
+            Some(Value::Null) => None,
+            Some(Value::String(v)) if v.is_empty() => None,
+            Some(Value::String(v)) => chrono::NaiveDate::parse_from_str(v.get(..10).unwrap_or(v), "%Y-%m-%d").ok(),
+            Some(_) => None,
+        };
+        if let (Some(a), Some(z)) = (eff_start, eff_target)
+            && a > z
+        {
+            return Err(ApiError::bad_body(
+                json!({"non_field_errors": ["Start date cannot exceed target date"]}),
+            ));
+        }
+        validate_date_range(eff_start, eff_target)?;
     }
     if let Some(st_) = s(&b, "status")
         && !MODULE_STATUSES.contains(&st_)
@@ -1176,15 +1219,15 @@ async fn list_archived(
     p.require(&[ADMIN, MEMBER, GUEST])?;
     json_rows(
         sqlx::query_scalar(&format!(
-            "SELECT {} FROM modules m {COUNTS}
-             WHERE m.project_id = $2 AND m.workspace_id = $3 AND m.archived_at IS NOT NULL AND m.deleted_at IS NULL
+            "{} WHERE m.project_id = $2 AND m.workspace_id = $3 AND m.archived_at IS NOT NULL AND m.deleted_at IS NULL
              ORDER BY {} DESC, m.created_at DESC",
-            module_json(&fav("$1")),
+            module_select_scoped("$1", "$4"),
             fav("$1"),
         ))
         .bind(user.id)
         .bind(project_id)
-        .bind(p.workspace_id()),
+        .bind(p.workspace_id())
+        .bind(p.restricted_guest()),
         &st.db,
     )
     .await
@@ -1199,12 +1242,13 @@ async fn get_archived(
     p.require(&[ADMIN, MEMBER, GUEST])?;
     json_row(
         sqlx::query_scalar(&format!(
-            "{} WHERE m.id = $2 AND m.project_id = $3 AND m.workspace_id = $4 AND m.archived_at IS NOT NULL AND m.deleted_at IS NULL",
-            module_select("$1")
+            "{} WHERE m.id = $2 AND m.project_id = $3 AND m.workspace_id = $5 AND m.archived_at IS NOT NULL AND m.deleted_at IS NULL",
+            module_select_scoped("$1", "$4")
         ))
         .bind(user.id)
         .bind(pk)
         .bind(project_id)
+        .bind(p.restricted_guest())
         .bind(p.workspace_id()),
         &st.db,
     )
@@ -1215,13 +1259,15 @@ async fn get_archived(
 /// member of (Plane's `WorkspaceModulesEndpoint`).
 async fn workspace_list(State(st): State<AppState>, user: CurrentUser, Path(slug): Path<String>) -> ApiResult {
     let ws = require_workspace(&st.db, &user, &slug).await?;
+    let counts = module_counts("AND (pm.role > 5 OR COALESCE(p.guest_view_all_features, false) OR i.created_by_id = $1)");
     json_rows(
         sqlx::query_scalar(&format!(
-            "SELECT ({} - 'completed_estimate_points' - 'is_favorite' - 'total_estimate_points') FROM modules m {COUNTS}
+            "SELECT ({} - 'completed_estimate_points' - 'is_favorite' - 'total_estimate_points') FROM modules m
              JOIN projects p ON p.id = m.project_id AND p.deleted_at IS NULL AND p.archived_at IS NULL
+             JOIN project_members pm ON pm.project_id = m.project_id AND pm.member_id = $1
+                  AND pm.is_active AND pm.deleted_at IS NULL
+             {counts}
              WHERE m.workspace_id = $2 AND m.archived_at IS NULL AND m.deleted_at IS NULL
-               AND EXISTS (SELECT 1 FROM project_members pm WHERE pm.project_id = m.project_id AND pm.member_id = $1
-                           AND pm.is_active AND pm.deleted_at IS NULL)
              ORDER BY m.created_at DESC",
             module_json(&fav("$1")),
         ))

@@ -116,6 +116,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0001_schema", include_str!("../migrations/0001_schema.sql")),
     ("0002_defaults", include_str!("../migrations/0002_defaults.sql")),
     ("0003_auth_tokens", include_str!("../migrations/0003_auth_tokens.sql")),
+    (
+        "0004_plane_10543_10514",
+        include_str!("../migrations/0004_plane_10543_10514.sql"),
+    ),
 ];
 
 pub fn app(state: AppState) -> Router {

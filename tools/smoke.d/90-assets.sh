@@ -212,5 +212,61 @@ if [ -n "${ISSUE_ID:-}" ]; then
     || { echo "✖ Plane #10585: non-creator restored foreign draft asset" >&2; exit 1; }
   psql "$DB_ASSETS" -Atc "DELETE FROM file_assets WHERE id IN ('$LEG_ASSET','$DR_ASSET'); DELETE FROM draft_issues WHERE id='$DRAFT_ID'; DELETE FROM api_tokens WHERE user_id='$LEGACY_UID'; DELETE FROM project_members WHERE member_id='$LEGACY_UID'; DELETE FROM workspace_members WHERE member_id='$LEGACY_UID'" >/dev/null
   echo "✔ Plane #10585: legacy & draft asset creator/member/guest isolation verified"
+
+  # Plane #10582: script-capable attachment MIME types rejected -> 400
+  for bad_mime in "image/svg+xml" "text/javascript"; do
+    code=$(curl -s -b "$jar" -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' \
+      -d '{"name":"bad.txt","type":"'"$bad_mime"'","size":10}' \
+      "$BASE/api/assets/v2/workspaces/$SLUG/projects/$PROJECT/issues/$ISSUE_ID/attachments/")
+    [[ "$code" == 400 ]] || { echo "✖ Plane #10582: MIME $bad_mime -> $code (expected 400)" >&2; exit 1; }
+  done
+  echo "✔ Plane #10582: script-capable attachment MIME types rejected -> 400"
+
+  # Plane #10572: 6th duplicate-assets call for same (user, asset) -> 429
+  DUP_TOK="asset-dup-tok-$RANDOM-$RANDOM"
+  DUP_UID=$(psql "$DB_ASSETS" -At -v ON_ERROR_STOP=1 -v admin="$EMAIL" -v ws="$WS_ID" -v proj="$PROJECT" -v tok="$DUP_TOK" <<< "
+    WITH u AS (
+      INSERT INTO users (id, email, username, password, display_name, token, is_active, last_login_medium, token_updated_at)
+      SELECT gen_random_uuid(), 'dupmem-'||gen_random_uuid()::text||'@example.com', gen_random_uuid()::text, password, 'DupMem', gen_random_uuid()::text, true, 'email', now()
+      FROM users WHERE email=:'admin' RETURNING id
+    ),
+    wm AS (INSERT INTO workspace_members (id, workspace_id, member_id, role, is_active, created_at, updated_at) SELECT gen_random_uuid(), :'ws', u.id, 15, true, now(), now() FROM u),
+    pm AS (INSERT INTO project_members (id, workspace_id, project_id, member_id, role, is_active, view_props, default_props, preferences, sort_order) SELECT gen_random_uuid(), :'ws', :'proj'::uuid, u.id, 15, true, '{}', '{}', '{}', 65535 FROM u),
+    at AS (INSERT INTO api_tokens (id, token, label, user_type, user_id, workspace_id, is_active, created_at, updated_at) SELECT gen_random_uuid(), :'tok', 'dupmem', 0, u.id, :'ws', true, now(), now() FROM u)
+    SELECT id FROM u
+  " | head -1)
+  DUP_JSON=$(curl -fsS -H "X-Api-Key: $DUP_TOK" -H 'content-type: application/json' \
+    -d '{"name":"dup.txt","type":"text/plain","size":4,"entity_type":"ISSUE_DESCRIPTION"}' \
+    "$BASE/api/assets/v2/workspaces/$SLUG/projects/$PROJECT/")
+  DUP_SRC=$(jq -r '.asset_id' <<<"$DUP_JSON")
+  DUP_UP_TOK=$(jq -r '.upload_data.fields.token' <<<"$DUP_JSON")
+  curl -fsS -o /dev/null -F "token=$DUP_UP_TOK" -F "file=@-;filename=dup.txt" "$BASE/api/assets/v2/upload/$DUP_SRC/" <<< "dup"
+  curl -fsS -o /dev/null -X PATCH -H "X-Api-Key: $DUP_TOK" -H 'content-type: application/json' -d '{}' \
+    "$BASE/api/assets/v2/workspaces/$SLUG/projects/$PROJECT/$DUP_SRC/"
+  for i in 1 2 3 4 5; do
+    dcode=$(curl -s -H "X-Api-Key: $DUP_TOK" -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' \
+      -d '{"entity_type":"ISSUE_DESCRIPTION"}' "$BASE/api/assets/v2/workspaces/$SLUG/duplicate-assets/$DUP_SRC/")
+    [[ "$dcode" == 2* ]] || { echo "✖ Plane #10572: duplicate #$i -> $dcode (expected 2xx)" >&2; exit 1; }
+  done
+  dcode=$(curl -s -H "X-Api-Key: $DUP_TOK" -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' \
+    -d '{"entity_type":"ISSUE_DESCRIPTION"}' "$BASE/api/assets/v2/workspaces/$SLUG/duplicate-assets/$DUP_SRC/")
+  [[ "$dcode" == 429 ]] || { echo "✖ Plane #10572: 6th duplicate -> $dcode (expected 429)" >&2; exit 1; }
+  echo "✔ Plane #10572: 6th duplicate-assets call throttled -> 429"
+
+  # Plane #10770/#10775: private page asset returns 403 to another project member
+  call POST "/api/workspaces/$SLUG/projects/$PROJECT/pages/" '{"name":"PrivAssetPage","access":1}'
+  PRIV_PAGE=$(field '.id')
+  call POST "/api/assets/v2/workspaces/$SLUG/projects/$PROJECT/" "{\"name\":\"priv.png\",\"type\":\"image/png\",\"size\":4,\"entity_type\":\"PAGE_DESCRIPTION\",\"entity_identifier\":\"$PRIV_PAGE\"}"
+  PRIV_ASSET=$(field '.asset_id')
+  PRIV_TOK=$(field '.upload_data.fields.token')
+  curl -s -o /dev/null -F "token=$PRIV_TOK" -F "file=@-;filename=priv.png" "$BASE/api/assets/v2/upload/$PRIV_ASSET/" <<< "priv"
+  call PATCH "/api/assets/v2/workspaces/$SLUG/projects/$PROJECT/$PRIV_ASSET/" '{}'
+  pcode=$(curl -s -H "X-Api-Key: $DUP_TOK" -o /dev/null -w '%{http_code}' "$BASE/api/assets/v2/workspaces/$SLUG/projects/$PROJECT/$PRIV_ASSET/")
+  [[ "$pcode" == 403 ]] || { echo "✖ Plane #10770/#10775: member read private page asset -> $pcode (expected 403)" >&2; exit 1; }
+  call DELETE "/api/assets/v2/workspaces/$SLUG/projects/$PROJECT/$PRIV_ASSET/"
+  call POST "/api/workspaces/$SLUG/projects/$PROJECT/pages/$PRIV_PAGE/archive/"
+  call DELETE "/api/workspaces/$SLUG/projects/$PROJECT/pages/$PRIV_PAGE/"
+  psql "$DB_ASSETS" -Atc "DELETE FROM file_assets WHERE created_by_id='$DUP_UID'; DELETE FROM api_tokens WHERE user_id='$DUP_UID'; DELETE FROM project_members WHERE member_id='$DUP_UID'; DELETE FROM workspace_members WHERE member_id='$DUP_UID'" >/dev/null
+  echo "✔ Plane #10770/#10775: private page asset denied -> 403 to other project member"
 fi
 

@@ -503,6 +503,8 @@ async fn draft_convert(
     created(result)
 }
 
+const MAX_BULK_DATE_UPDATES: usize = 500;
+
 async fn issue_dates(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -515,13 +517,29 @@ async fn issue_dates(
         .get("updates")
         .and_then(Value::as_array)
         .ok_or_else(|| ApiError::bad("Invalid updates"))?;
-    let mut tx = st.db.begin().await?;
-    let mut changed_ids: Vec<Uuid> = Vec::new();
-    let mut notify_batches = Vec::new();
+    if updates.len() > MAX_BULK_DATE_UPDATES {
+        return Err(ApiError::bad(format!(
+            "updates must be a list of at most {MAX_BULK_DATE_UPDATES} items"
+        )));
+    }
+    // One update per work item (the last one wins) so a repeated id cannot multiply the work.
+    let mut deduped: Vec<(Uuid, Option<chrono::NaiveDate>, Option<chrono::NaiveDate>)> = Vec::new();
+    let mut index_by_id: HashMap<Uuid, usize> = HashMap::new();
     for update in updates {
         let id = optional_uuid(update, "id")?.ok_or_else(|| ApiError::bad("Invalid issue id"))?;
         let start = optional_date(update, "start_date")?;
         let target = optional_date(update, "target_date")?;
+        if let Some(&idx) = index_by_id.get(&id) {
+            deduped[idx] = (id, start, target);
+        } else {
+            index_by_id.insert(id, deduped.len());
+            deduped.push((id, start, target));
+        }
+    }
+    let mut tx = st.db.begin().await?;
+    let mut changed_ids: Vec<Uuid> = Vec::new();
+    let mut notify_batches = Vec::new();
+    for (id, start, target) in deduped {
         let dates: Option<(Option<chrono::NaiveDate>, Option<chrono::NaiveDate>)> = sqlx::query_as("SELECT start_date,target_date FROM issues WHERE id=$1 AND project_id=$2 AND workspace_id=$3 AND deleted_at IS NULL FOR UPDATE").bind(id).bind(project).bind(p.workspace_id()).fetch_optional(&mut *tx).await?;
         if let Some((old_start, old_target)) = dates {
             if start
@@ -2075,6 +2093,26 @@ async fn history(
     .await
 }
 
+/// `skip_activity` only covers the editor's description migration, so it is ignored when any other field is sent.
+pub(crate) fn should_skip_activity(body: &Value) -> bool {
+    let skip = matches!(body.get("skip_activity"), Some(Value::Bool(true)))
+        || body
+            .get("skip_activity")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    if !skip || body.get("description_html").is_none_or(Value::is_null) {
+        return false;
+    }
+    body.as_object().is_some_and(|m| {
+        m.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "skip_activity" | "description_html" | "description_json" | "description_binary"
+            )
+        })
+    })
+}
+
 pub(crate) async fn update(
     State(st): State<AppState>,
     user: CurrentUser,
@@ -2084,13 +2122,20 @@ pub(crate) async fn update(
     let p = require_project(&st.db, &user, &slug, project_id).await?;
     p.require(&[ADMIN, MEMBER])?;
     let webhook_before = crate::webhook_out::model_data(&st.db, "issue", issue_id, p.workspace_id()).await?;
-    let webhook_body = body.clone();
+    let skip_activity = should_skip_activity(&body);
+    let mut webhook_body = body.clone();
+    if let Some(obj) = webhook_body.as_object_mut() {
+        obj.remove("skip_activity");
+    }
     let object = body.as_object().ok_or_else(|| ApiError::bad("Invalid request"))?;
     if object.keys().any(|k| {
         ![
             "name",
             "priority",
             "description_html",
+            "description_json",
+            "description_binary",
+            "skip_activity",
             "state_id",
             "assignee_ids",
             "label_ids",
@@ -2359,23 +2404,25 @@ pub(crate) async fn update(
                 "start_date" => ("start_date", "updated the start date to "),
                 _ => ("target_date", "updated the target date to"),
             };
-            let mut event = crate::activity::ActivityEvent::new(
-                issue_id,
-                project_id,
-                p.workspace_id(),
-                user.id,
-                "updated",
-                comment,
-            );
-            event.field = Some(activity_field);
-            event.old_value =
-                old.get(field)
-                    .and_then(Value::as_str)
+            if !(field == "description_html" && skip_activity) {
+                let mut event = crate::activity::ActivityEvent::new(
+                    issue_id,
+                    project_id,
+                    p.workspace_id(),
+                    user.id,
+                    "updated",
+                    comment,
+                );
+                event.field = Some(activity_field);
+                event.old_value =
+                    old.get(field)
+                        .and_then(Value::as_str)
+                        .or(if field.ends_with("_date") { Some("") } else { None });
+                event.new_value = value
+                    .as_str()
                     .or(if field.ends_with("_date") { Some("") } else { None });
-            event.new_value = value
-                .as_str()
-                .or(if field.ends_with("_date") { Some("") } else { None });
-            crate::activity::record(&mut *tx, event).await?;
+                crate::activity::record(&mut *tx, event).await?;
+            }
             if field == "description_html" {
                 let updated = sqlx::query("UPDATE issue_description_versions v SET description_html=i.description_html,description_stripped=i.description_stripped,description_json=i.description_json,description_binary=i.description_binary,last_saved_at=now() FROM issues i WHERE v.id=(SELECT id FROM issue_description_versions WHERE issue_id=$1 AND project_id=$2 AND workspace_id=$3 AND deleted_at IS NULL ORDER BY last_saved_at DESC LIMIT 1) AND v.owned_by_id=$4 AND v.last_saved_at >= now() - interval '10 minutes' AND i.id=$1 AND i.project_id=$2 AND i.workspace_id=$3 AND i.deleted_at IS NULL")
                     .bind(issue_id).bind(project_id).bind(p.workspace_id()).bind(user.id).execute(&mut *tx).await?;
@@ -2838,5 +2885,37 @@ async fn list(
         workitems::list_with(&st.db, base, &q, Scope::Project(project_id), &item_sql).await
     } else {
         workitems::list(&st.db, base, &q, Scope::Project(project_id)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_skip_activity;
+    use serde_json::json;
+
+    #[test]
+    fn skip_activity_only_for_description_updates() {
+        assert!(should_skip_activity(&json!({
+            "skip_activity": true,
+            "description_html": "<p>migrated</p>"
+        })));
+        assert!(should_skip_activity(&json!({
+            "skip_activity": "true",
+            "description_html": "<p>migrated</p>",
+            "description_json": {},
+            "description_binary": null
+        })));
+        assert!(!should_skip_activity(&json!({
+            "skip_activity": true,
+            "description_html": "<p>migrated</p>",
+            "name": "Also renamed"
+        })));
+        assert!(!should_skip_activity(&json!({
+            "skip_activity": true,
+            "priority": "high"
+        })));
+        assert!(!should_skip_activity(&json!({
+            "description_html": "<p>normal edit</p>"
+        })));
     }
 }

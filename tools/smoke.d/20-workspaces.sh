@@ -88,11 +88,11 @@ call GET "/api/workspaces/$SLUG/invitations/"
 jq -e --arg id "$inv_admin_id" 'any(.[]; .id == $id and .token and .invite_link)' <<<"$body" >/dev/null || { echo "✖ admin invite list missing token/invite_link" >&2; exit 1; }
 
 m_list=$(curl -fsS -H "X-Api-Key: $inv_member_tok" "$BASE/api/workspaces/$SLUG/invitations/")
-jq -e 'length >= 2 and all(.[]; (has("token") | not) and (has("invite_link") | not))' <<<"$m_list" >/dev/null \
-  || { echo "✖ Plane #10497: member invite list leaked token/invite_link: $m_list" >&2; exit 1; }
+jq -e 'length >= 2 and all(.[]; (has("token") | not) and (has("invite_link") | not) and (has("message") | not))' <<<"$m_list" >/dev/null \
+  || { echo "✖ Plane #10497/#10514: member invite list leaked token/invite_link/message: $m_list" >&2; exit 1; }
 m_get=$(curl -fsS -H "X-Api-Key: $inv_member_tok" "$BASE/api/workspaces/$SLUG/invitations/$inv_admin_id/")
-jq -e '(has("token") | not) and (has("invite_link") | not) and .role == 20' <<<"$m_get" >/dev/null \
-  || { echo "✖ Plane #10497: member invite retrieve leaked token: $m_get" >&2; exit 1; }
+jq -e '(has("token") | not) and (has("invite_link") | not) and (has("message") | not) and .role == 20' <<<"$m_get" >/dev/null \
+  || { echo "✖ Plane #10497/#10514: member invite retrieve leaked token/message: $m_get" >&2; exit 1; }
 m_patch=$(curl -fsS -H "X-Api-Key: $inv_member_tok" -X PATCH -H 'content-type: application/json' -d '{"role":5}' "$BASE/api/workspaces/$SLUG/invitations/$inv_mem_id/")
 jq -e '(has("token") | not) and (has("invite_link") | not) and .role == 5' <<<"$m_patch" >/dev/null \
   || { echo "✖ Plane #10497: member invite patch leaked token: $m_patch" >&2; exit 1; }

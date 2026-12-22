@@ -509,7 +509,15 @@ pub fn spawn_copy_page_assets(st: AppState, workspace_id: Uuid, project_id: Uuid
         let originals: Vec<AssetRow> = match sqlx::query_as(
             "SELECT id, attributes, asset, size, entity_type, storage_metadata
              FROM file_assets
-             WHERE workspace_id = $1 AND project_id = $2 AND id = ANY($3) AND deleted_at IS NULL",
+             WHERE workspace_id = $1
+               AND id = ANY($3)
+               AND deleted_at IS NULL
+               AND (
+                   project_id = $2
+                   OR (project_id IS NULL AND page_id IN (
+                       SELECT page_id FROM project_pages WHERE project_id = $2 AND deleted_at IS NULL
+                   ))
+               )",
         )
         .bind(workspace_id)
         .bind(project_id)
@@ -529,6 +537,13 @@ pub fn spawn_copy_page_assets(st: AppState, workspace_id: Uuid, project_id: Uuid
 
         let mut replacements: Vec<(String, String)> = Vec::new();
         for orig in originals {
+            // Copy only what the user may read, as on the asset routes (Plane SECU-807).
+            if !crate::assets::asset_project_accessible(&st.db, user_id, orig.id, workspace_id)
+                .await
+                .unwrap_or(false)
+            {
+                continue;
+            }
             let new_id = Uuid::new_v4();
             let name = crate::assets::sanitize_filename(
                 orig.attributes.get("name").and_then(Value::as_str).unwrap_or("unnamed"),

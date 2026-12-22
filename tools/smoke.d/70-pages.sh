@@ -30,7 +30,7 @@ call GET "/api/workspaces/$SLUG/projects/$PROJECT/pages/$PAGE/description/"
 call POST "/api/workspaces/$SLUG/projects/$PROJECT/pages/$PAGE/archive/"
 call DELETE "/api/workspaces/$SLUG/projects/$PROJECT/pages/$PAGE/"
 
-# Plane #10566: non-owner member cannot change parent on another user's page
+# Plane #10543: page parent field removed (ignored on PATCH, omitted on GET)
 P="/api/workspaces/$SLUG/projects/$PROJECT/pages"
 OWNER_PAGE=$(curl -fsS -b "$jar" -H 'content-type: application/json' -d '{"name":"OwnerPage","access":0}' "$BASE$P/" | jq -r '.id')
 PAGE_MEM_TOK="page-mem-tok-$RANDOM-$RANDOM"
@@ -47,12 +47,13 @@ PAGE_MEM_UID=$(psql "${DATABASE_URL:-postgres://localhost/saturn}" -At -v ON_ERR
   SELECT id FROM u
 " | head -1)
 MEM_OWN_PAGE=$(curl -fsS -H "X-Api-Key: $PAGE_MEM_TOK" -H 'content-type: application/json' -d '{"name":"MemOwnPage","access":0}' "$BASE$P/" | jq -r '.id')
+owner_page_json=$(curl -fsS -b "$jar" "$BASE$P/$OWNER_PAGE/")
+jq -e 'has("parent") | not' <<<"$owner_page_json" >/dev/null \
+  || { echo "✖ Plane #10543: page GET still contains parent key: $owner_page_json" >&2; exit 1; }
 code=$(curl -s -o /dev/null -w '%{http_code}' -X PATCH -H "X-Api-Key: $PAGE_MEM_TOK" -H 'content-type: application/json' -d '{"parent":"'"$MEM_OWN_PAGE"'"}' "$BASE$P/$OWNER_PAGE/")
-[[ "$code" == 400 ]] || { echo "✖ Plane #10566: non-owner parent change -> $code (expected 400)" >&2; exit 1; }
+[[ "$code" == 200 ]] || { echo "✖ Plane #10543: PATCH with ignored parent -> $code (expected 200)" >&2; exit 1; }
 [[ $(curl -s -o /dev/null -w '%{http_code}' -X PATCH -H "X-Api-Key: $PAGE_MEM_TOK" -H 'content-type: application/json' -d '{"name":"OwnerPageEdited"}' "$BASE$P/$OWNER_PAGE/") == 200 ]] \
-  || { echo "✖ Plane #10566: non-owner rename failed" >&2; exit 1; }
-[[ $(curl -s -o /dev/null -w '%{http_code}' -X PATCH -H "X-Api-Key: $PAGE_MEM_TOK" -H 'content-type: application/json' -d '{"parent":null}' "$BASE$P/$OWNER_PAGE/") == 200 ]] \
-  || { echo "✖ Plane #10566: non-owner same null parent failed" >&2; exit 1; }
+  || { echo "✖ Plane #10543: non-owner rename failed" >&2; exit 1; }
 
 # Plane #10562: only page owner or project/workspace admin can lock/unlock a page
 [[ $(curl -s -o /dev/null -w '%{http_code}' -X POST -H "X-Api-Key: $PAGE_MEM_TOK" "$BASE$P/$OWNER_PAGE/lock/") == 400 ]] \
@@ -74,4 +75,4 @@ call DELETE "$P/$MEM_OWN_PAGE/"
 call POST "$P/$OWNER_PAGE/archive/"
 call DELETE "$P/$OWNER_PAGE/"
 psql "${DATABASE_URL:-postgres://localhost/saturn}" -X -q -c "DELETE FROM api_tokens WHERE user_id='$PAGE_MEM_UID'; DELETE FROM project_members WHERE member_id='$PAGE_MEM_UID'; DELETE FROM workspace_members WHERE member_id='$PAGE_MEM_UID'"
-echo "✔ Plane #10566: non-owner page parent change rejected"
+echo "✔ Plane #10543: page parent field removed and ignored on PATCH"
