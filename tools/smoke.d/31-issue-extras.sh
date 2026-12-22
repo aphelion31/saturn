@@ -35,7 +35,7 @@ call DELETE "/api/workspaces/$SLUG/draft-issues/$DRAFT/"
 too_many=$(jq -cn --arg id "$EXTRA_ISSUE" '{updates:[range(501) | {id:$id,start_date:"2026-02-01"}]}')
 code=$(curl -s -b "$jar" -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d "$too_many" "$BASE$EXTRA_BASE/issue-dates/")
 [[ "$code" == 400 ]] || { echo "✖ Plane #10592: >500 issue-dates -> $code (expected 400)" >&2; exit 1; }
-call POST "$EXTRA_BASE/issue-dates/" "{\"updates\":[{\"id\":\"$EXTRA_ISSUE\",\"start_date\":\"2026-03-01\"},{\"id\":\"$EXTRA_ISSUE\",\"start_date\":\"2026-03-05\"}]}"
+call POST "$EXTRA_BASE/issue-dates/" "{\"updates\":[{\"id\":\"$EXTRA_ISSUE\",\"start_date\":\"2026-03-01\",\"target_date\":\"2026-03-10\"},{\"id\":\"$EXTRA_ISSUE\",\"start_date\":\"2026-03-05\",\"target_date\":\"2026-03-10\"}]}"
 call GET "$EXTRA_BASE/issues/$EXTRA_ISSUE/"
 [[ "$(field '.start_date')" == "2026-03-05" ]] || { echo "✖ Plane #10592: duplicate issue-dates last-wins failed" >&2; exit 1; }
 echo "✔ Plane #10592: issue-dates capped at 500 and deduped"
