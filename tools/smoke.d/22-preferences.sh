@@ -38,3 +38,11 @@ call PATCH "/api/workspaces/$SLUG/sidebar-preferences/" '[{"key":"views","is_pin
 call PATCH "/api/workspaces/$SLUG/sidebar-preferences/analytics/" '{"sort_order":1}'
 call GET "/api/workspaces/$SLUG/home-preferences/"
 call PATCH "/api/workspaces/$SLUG/home-preferences/recents/" '{"is_enabled":false}'
+
+# Plane #10772: PATCH /api/users/me/ ignores avatar text field
+orig_avatar=$(curl -fsS -b "$jar" "$BASE/api/users/me/" | jq -r '.avatar // ""')
+call PATCH /api/users/me/ '{"avatar":"https://evil.example/x.png"}'
+new_avatar=$(field '.avatar // ""')
+[[ "$new_avatar" == "$orig_avatar" && "$new_avatar" != "https://evil.example/x.png" ]] \
+  || { echo "✖ Plane #10772: avatar overwritten via PATCH /api/users/me/: $new_avatar" >&2; exit 1; }
+echo "✔ Plane #10772: PATCH /api/users/me/ ignores avatar text field"

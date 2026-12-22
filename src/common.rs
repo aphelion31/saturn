@@ -601,4 +601,42 @@ mod tests {
             assert!(!super::is_valid_reaction(bad), "expected invalid reaction: {bad:?}");
         }
     }
+
+    #[test]
+    fn date_range_cap_and_clamp() {
+        use chrono::NaiveDate;
+        let start = NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
+        let ok_end = start + chrono::Duration::days(super::MAX_DATE_RANGE_DAYS + super::DATE_RANGE_TZ_SLACK_DAYS);
+        let too_far = ok_end + chrono::Duration::days(1);
+        assert!(super::validate_date_range(Some(start), Some(ok_end)).is_ok());
+        assert!(super::validate_date_range(Some(start), Some(too_far)).is_err());
+        assert_eq!(
+            super::clamp_end_date(start, too_far),
+            start + chrono::Duration::days(super::MAX_DATE_RANGE_DAYS)
+        );
+        let near_max = NaiveDate::MAX - chrono::Duration::days(10);
+        assert_eq!(super::clamp_end_date(near_max, NaiveDate::MAX), NaiveDate::MAX);
+    }
+}
+
+pub const MAX_DATE_RANGE_DAYS: i64 = 3660;
+pub const DATE_RANGE_TZ_SLACK_DAYS: i64 = 1;
+
+pub fn validate_date_range(start: Option<chrono::NaiveDate>, end: Option<chrono::NaiveDate>) -> Result<(), ApiError> {
+    if let (Some(s), Some(e)) = (start, end)
+        && (e - s).num_days() > MAX_DATE_RANGE_DAYS + DATE_RANGE_TZ_SLACK_DAYS
+    {
+        return Err(ApiError::bad_body(serde_json::json!({
+            "non_field_errors": [format!("The date range cannot be longer than {MAX_DATE_RANGE_DAYS} days")]
+        })));
+    }
+    Ok(())
+}
+
+pub fn clamp_end_date(start: chrono::NaiveDate, end: chrono::NaiveDate) -> chrono::NaiveDate {
+    if (end - start).num_days() <= MAX_DATE_RANGE_DAYS {
+        end
+    } else {
+        start + chrono::Duration::days(MAX_DATE_RANGE_DAYS)
+    }
 }

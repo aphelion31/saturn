@@ -385,11 +385,17 @@ async fn issues_list(
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult {
     let b = require_anchor(&st.db, &anchor).await?;
+    // Subscriber, mention and intake relations are not public data, so they are not filterable on a board.
+    const NON_PUBLIC_FILTERS: &[&str] = &["subscriber", "mentions", "intake_status", "inbox_status"];
+    let public_q: HashMap<String, String> = q
+        .into_iter()
+        .filter(|(k, _)| !NON_PUBLIC_FILTERS.contains(&k.as_str()))
+        .collect();
     let base = Base::new(
         format!("i.project_id = $1 AND i.workspace_id = $2 AND {ACTIVE}"),
         vec![Arg::Uuid(b.project_id), Arg::Uuid(b.workspace_id)],
     );
-    workitems::list(&st.db, base, &q, Scope::Project(b.project_id)).await
+    workitems::list(&st.db, base, &public_q, Scope::Project(b.project_id)).await
 }
 
 /// GET /api/public/anchor/{anchor}/issues/{issue_id}/
@@ -1612,12 +1618,10 @@ async fn intake_issue_create(
 }
 
 /// GET /api/public/workspaces/{slug}/projects/{project_id}/anchor/
-/// GET /api/public/workspaces/{slug}/projects/{project_id}/anchor/
-/// Only active project members may resolve a project ID to its share anchor;
-/// non-members and inactive members receive the same 404 as unpublished projects.
+/// Anonymous lookup allowed for published project boards (Plane #10731 revert of SECU-7).
 async fn workspace_project_anchor(
     State(st): State<AppState>,
-    user: CurrentUser,
+    _user: MaybeUser,
     Path((slug, project_id)): Path<(String, Uuid)>,
 ) -> ApiResult {
     let row: Option<(Value,)> = sqlx::query_as(
@@ -1640,20 +1644,15 @@ async fn workspace_project_anchor(
         )
         FROM deploy_boards b
         JOIN workspaces w ON w.id = b.workspace_id
-        JOIN project_members pm ON pm.project_id = b.project_id AND pm.workspace_id = b.workspace_id
         WHERE w.slug = $1 AND b.project_id = $2
           AND b.entity_identifier = $2 AND b.entity_name = 'project'
           AND b.deleted_at IS NULL
           AND w.deleted_at IS NULL
           AND NOT b.is_disabled
-          AND pm.member_id = $3
-          AND pm.is_active = true
-          AND pm.deleted_at IS NULL
         LIMIT 1",
     )
     .bind(&slug)
     .bind(project_id)
-    .bind(user.id)
     .fetch_optional(&st.db)
     .await?;
 
@@ -1744,12 +1743,29 @@ async fn public_create_asset(
     })))
 }
 
+/// Caller's own comment-image asset on this board: unbound, or bound to their own EXTERNAL comment.
+const OWN_SPACE_COMMENT_ASSET: &str = "f.workspace_id = $2 AND f.project_id = $3 AND f.created_by_id = $4
+    AND f.entity_type = 'COMMENT_DESCRIPTION'
+    AND (
+        f.comment_id IS NULL
+        OR EXISTS (
+            SELECT 1 FROM issue_comments c
+            WHERE c.id = f.comment_id
+              AND c.project_id = $3
+              AND c.workspace_id = $2
+              AND c.access = 'EXTERNAL'
+              AND c.actor_id = $4
+              AND c.deleted_at IS NULL
+        )
+    )";
+
 async fn public_download_asset(
     State(st): State<AppState>,
-    _user: MaybeUser,
+    user: MaybeUser,
     Path((anchor, asset_id)): Path<(String, Uuid)>,
 ) -> Result<axum::response::Response, ApiError> {
     let b_ctx = require_anchor(&st.db, &anchor).await?;
+    let user_id = user.0.map(|u| u.id);
     let row: Option<(String, Value)> = sqlx::query_as(&format!(
         "SELECT f.asset, f.attributes
          FROM file_assets f
@@ -1783,11 +1799,18 @@ async fn public_download_asset(
                          AND {ACTIVE}
                    )
                )
+               OR (
+                   $4::uuid IS NOT NULL
+                   AND f.entity_type = 'COMMENT_DESCRIPTION'
+                   AND f.comment_id IS NULL
+                   AND f.created_by_id = $4
+               )
            )"
     ))
     .bind(asset_id)
     .bind(b_ctx.workspace_id)
     .bind(b_ctx.project_id)
+    .bind(user_id)
     .fetch_optional(&st.db)
     .await?;
     let (key, attrs) = row.ok_or_else(ApiError::not_found)?;
@@ -1801,12 +1824,10 @@ async fn public_mark_uploaded(
     body: Option<Json<Value>>,
 ) -> ApiResult<StatusCode> {
     let b_ctx = require_anchor(&st.db, &anchor).await?;
-    let row: Option<(Uuid,)> = sqlx::query_as(
-        "SELECT id FROM file_assets
-         WHERE id = $1 AND workspace_id = $2 AND project_id = $3
-           AND entity_type = 'COMMENT_DESCRIPTION'
-           AND created_by_id = $4 AND deleted_at IS NULL",
-    )
+    let row: Option<(Uuid,)> = sqlx::query_as(&format!(
+        "SELECT f.id FROM file_assets f
+         WHERE f.id = $1 AND {OWN_SPACE_COMMENT_ASSET} AND f.deleted_at IS NULL"
+    ))
     .bind(asset_id)
     .bind(b_ctx.workspace_id)
     .bind(b_ctx.project_id)
@@ -1836,12 +1857,10 @@ async fn public_delete_asset(
     Path((anchor, asset_id)): Path<(String, Uuid)>,
 ) -> ApiResult<StatusCode> {
     let b_ctx = require_anchor(&st.db, &anchor).await?;
-    let row: Option<(Uuid,)> = sqlx::query_as(
-        "SELECT id FROM file_assets
-         WHERE id = $1 AND workspace_id = $2 AND project_id = $3
-           AND entity_type IN ('ISSUE_DESCRIPTION', 'COMMENT_DESCRIPTION')
-           AND created_by_id = $4 AND deleted_at IS NULL",
-    )
+    let row: Option<(Uuid,)> = sqlx::query_as(&format!(
+        "SELECT f.id FROM file_assets f
+         WHERE f.id = $1 AND {OWN_SPACE_COMMENT_ASSET} AND f.deleted_at IS NULL"
+    ))
     .bind(asset_id)
     .bind(b_ctx.workspace_id)
     .bind(b_ctx.project_id)
@@ -1864,12 +1883,10 @@ async fn public_restore_asset(
     Path((anchor, asset_id)): Path<(String, Uuid)>,
 ) -> ApiResult<StatusCode> {
     let b_ctx = require_anchor(&st.db, &anchor).await?;
-    let row: Option<(Uuid,)> = sqlx::query_as(
-        "SELECT id FROM file_assets
-         WHERE id = $1 AND workspace_id = $2 AND project_id = $3
-           AND entity_type IN ('ISSUE_DESCRIPTION', 'COMMENT_DESCRIPTION')
-           AND created_by_id = $4",
-    )
+    let row: Option<(Uuid,)> = sqlx::query_as(&format!(
+        "SELECT f.id FROM file_assets f
+         WHERE f.id = $1 AND {OWN_SPACE_COMMENT_ASSET}"
+    ))
     .bind(asset_id)
     .bind(b_ctx.workspace_id)
     .bind(b_ctx.project_id)
@@ -1932,35 +1949,20 @@ async fn public_bulk_assets(
         return Err(ApiError::bad("No asset ids provided."));
     }
 
-    let exists: (bool,) = sqlx::query_as(
-        "SELECT EXISTS (
-            SELECT 1 FROM file_assets
-            WHERE id = ANY($1) AND workspace_id = $2 AND project_id = $3
-              AND created_by_id = $4 AND deleted_at IS NULL
-        )",
-    )
+    let updated = sqlx::query(&format!(
+        "UPDATE file_assets f SET comment_id = $5, updated_at = now()
+         WHERE f.id = ANY($1) AND f.deleted_at IS NULL AND {OWN_SPACE_COMMENT_ASSET}"
+    ))
     .bind(&asset_ids)
     .bind(b_ctx.workspace_id)
     .bind(b_ctx.project_id)
     .bind(user.id)
-    .fetch_one(&st.db)
-    .await?;
-    if !exists.0 {
-        return Err(ApiError::not_found());
-    }
-
-    sqlx::query(
-        "UPDATE file_assets SET comment_id = $1, updated_at = now()
-         WHERE id = ANY($2) AND workspace_id = $3 AND project_id = $4 AND created_by_id = $5
-           AND entity_type = 'COMMENT_DESCRIPTION' AND deleted_at IS NULL",
-    )
     .bind(entity_id)
-    .bind(&asset_ids)
-    .bind(b_ctx.workspace_id)
-    .bind(b_ctx.project_id)
-    .bind(user.id)
     .execute(&st.db)
     .await?;
+    if updated.rows_affected() == 0 {
+        return Err(ApiError::not_found());
+    }
 
     no_content()
 }

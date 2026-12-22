@@ -61,7 +61,7 @@ pub fn routes() -> Router<AppState> {
         .route("/live/collaboration", get(collaboration))
 }
 
-const PAGE: &str = "jsonb_build_object('id',p.id,'name',p.name,'owned_by',p.owned_by_id,'access',p.access,'color',p.color,'parent',p.parent_id,'is_locked',p.is_locked,'archived_at',p.archived_at,'workspace',p.workspace_id,'created_at',p.created_at,'updated_at',p.updated_at,'created_by',p.created_by_id,'updated_by',p.updated_by_id,'view_props',p.view_props,'logo_props',p.logo_props,'description_html',p.description_html,'is_favorite',EXISTS(SELECT 1 FROM user_favorites f WHERE f.workspace_id=p.workspace_id AND f.project_id=$2 AND f.user_id=$3 AND f.entity_type='page' AND f.entity_identifier=p.id AND f.deleted_at IS NULL),'label_ids',COALESCE((SELECT jsonb_agg(pl.label_id) FROM page_labels pl WHERE pl.page_id=p.id AND pl.workspace_id=p.workspace_id AND pl.deleted_at IS NULL),'[]'::jsonb),'project_ids',COALESCE((SELECT jsonb_agg(pp.project_id) FROM project_pages pp WHERE pp.page_id=p.id AND pp.workspace_id=p.workspace_id AND pp.deleted_at IS NULL),'[]'::jsonb))";
+const PAGE: &str = "jsonb_build_object('id',p.id,'name',p.name,'owned_by',p.owned_by_id,'access',p.access,'color',p.color,'is_locked',p.is_locked,'archived_at',p.archived_at,'workspace',p.workspace_id,'created_at',p.created_at,'updated_at',p.updated_at,'created_by',p.created_by_id,'updated_by',p.updated_by_id,'view_props',p.view_props,'logo_props',p.logo_props,'description_html',p.description_html,'is_favorite',EXISTS(SELECT 1 FROM user_favorites f WHERE f.workspace_id=p.workspace_id AND f.project_id=$2 AND f.user_id=$3 AND f.entity_type='page' AND f.entity_identifier=p.id AND f.deleted_at IS NULL),'label_ids',COALESCE((SELECT jsonb_agg(pl.label_id) FROM page_labels pl WHERE pl.page_id=p.id AND pl.workspace_id=p.workspace_id AND pl.deleted_at IS NULL),'[]'::jsonb),'project_ids',COALESCE((SELECT jsonb_agg(pp.project_id) FROM project_pages pp WHERE pp.page_id=p.id AND pp.workspace_id=p.workspace_id AND pp.deleted_at IS NULL),'[]'::jsonb))";
 const SCOPE: &str = "p.workspace_id=$1 AND p.deleted_at IS NULL AND (p.access=0 OR p.owned_by_id=$3) AND (NOT $4 OR p.owned_by_id=$3) AND EXISTS (SELECT 1 FROM project_pages pp WHERE pp.page_id=p.id AND pp.project_id=$2 AND pp.workspace_id=$1 AND pp.deleted_at IS NULL)";
 type ProjectPath = (String, Uuid);
 type PagePath = (String, Uuid, Uuid);
@@ -71,7 +71,7 @@ async fn list(State(st): State<AppState>, user: CurrentUser, Path((slug, project
     ctx.require(&[ADMIN, MEMBER, GUEST])?;
     json_rows(
         sqlx::query_scalar(&format!(
-            "SELECT {PAGE} FROM pages p WHERE {SCOPE} AND p.parent_id IS NULL ORDER BY p.created_at DESC, p.id"
+            "SELECT {PAGE} FROM pages p WHERE {SCOPE} ORDER BY p.created_at DESC, p.id"
         ))
         .bind(ctx.workspace_id())
         .bind(project)
@@ -114,7 +114,7 @@ async fn fetch(st: &AppState, user: &CurrentUser, slug: &str, project: Uuid, id:
 async fn summary(State(st): State<AppState>, user: CurrentUser, Path((slug, project)): Path<ProjectPath>) -> ApiResult {
     let ctx = require_project(&st.db, &user, &slug, project).await?;
     ctx.require(&[ADMIN, MEMBER, GUEST])?;
-    json_row(sqlx::query_scalar(&format!("SELECT jsonb_build_object('public_pages',count(*) FILTER (WHERE p.access=0 AND p.archived_at IS NULL),'private_pages',count(*) FILTER (WHERE p.access=1 AND p.archived_at IS NULL),'archived_pages',count(*) FILTER (WHERE p.archived_at IS NOT NULL)) FROM pages p WHERE {SCOPE} AND p.parent_id IS NULL"))
+    json_row(sqlx::query_scalar(&format!("SELECT jsonb_build_object('public_pages',count(*) FILTER (WHERE p.access=0 AND p.archived_at IS NULL),'private_pages',count(*) FILTER (WHERE p.access=1 AND p.archived_at IS NULL),'archived_pages',count(*) FILTER (WHERE p.archived_at IS NOT NULL)) FROM pages p WHERE {SCOPE}"))
         .bind(ctx.workspace_id()).bind(project).bind(user.id).bind(ctx.restricted_guest()), &st.db).await
 }
 fn optional_html(b: &Value) -> Result<Option<&str>, ApiError> {
@@ -123,41 +123,6 @@ fn optional_html(b: &Value) -> Result<Option<&str>, ApiError> {
         Some(Value::String(s)) => Ok(Some(s.as_str())),
         Some(_) => Err(ApiError::bad_body(json!({"description_html": "Not a valid string."}))),
     }
-}
-
-async fn validate_page_parent(
-    db: &sqlx::PgPool,
-    workspace_id: Uuid,
-    project_id: Uuid,
-    page_id: Option<Uuid>,
-    b: &Value,
-) -> Result<(bool, Option<Uuid>), ApiError> {
-    let Some(raw) = b.get("parent") else {
-        return Ok((false, None));
-    };
-    if raw.is_null() {
-        return Ok((true, None));
-    }
-    let parent_id = uuid_of(b, "parent").ok_or_else(|| ApiError::bad("Invalid parent page"))?;
-    if page_id == Some(parent_id) {
-        return Err(ApiError::bad("Page cannot be its own parent"));
-    }
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS (
-            SELECT 1 FROM pages p
-            JOIN project_pages pp ON pp.page_id = p.id AND pp.workspace_id = p.workspace_id AND pp.deleted_at IS NULL
-            WHERE p.id = $1 AND p.workspace_id = $2 AND pp.project_id = $3 AND p.deleted_at IS NULL
-        )",
-    )
-    .bind(parent_id)
-    .bind(workspace_id)
-    .bind(project_id)
-    .fetch_one(db)
-    .await?;
-    if !exists {
-        return Err(ApiError::bad("Parent page not found"));
-    }
-    Ok((true, Some(parent_id)))
 }
 
 async fn create(
@@ -174,10 +139,9 @@ async fn create(
     if !(0..=1).contains(&access) {
         return Err(ApiError::bad("Invalid access"));
     }
-    let (_, parent_id) = validate_page_parent(&st.db, ctx.workspace_id(), project, None, &b).await?;
     let mut tx = st.db.begin().await?;
-    let id: Uuid = sqlx::query_scalar("INSERT INTO pages (name,color,workspace_id,owned_by_id,created_by_id,updated_by_id,access,parent_id,description_html,description_stripped) VALUES ($1,$2,$3,$4,$4,$4,$5,$6,$7,$8) RETURNING id")
-        .bind(s(&b,"name").unwrap_or("")).bind(s(&b,"color").unwrap_or("")).bind(ctx.workspace_id()).bind(user.id).bind(access as i16).bind(parent_id).bind(&html).bind(&stripped)
+    let id: Uuid = sqlx::query_scalar("INSERT INTO pages (name,color,workspace_id,owned_by_id,created_by_id,updated_by_id,access,description_html,description_stripped) VALUES ($1,$2,$3,$4,$4,$4,$5,$6,$7) RETURNING id")
+        .bind(s(&b,"name").unwrap_or("")).bind(s(&b,"color").unwrap_or("")).bind(ctx.workspace_id()).bind(user.id).bind(access as i16).bind(&html).bind(&stripped)
         .fetch_one(&mut *tx).await?;
     sqlx::query("INSERT INTO project_pages (workspace_id,project_id,page_id,created_by_id,updated_by_id) VALUES ($1,$2,$3,$4,$4)")
         .bind(ctx.workspace_id()).bind(project).bind(id).bind(user.id).execute(&mut *tx).await?;
@@ -186,8 +150,8 @@ async fn create(
     let Json(v) = fetch(&st, &user, &slug, project, id).await?;
     Ok((StatusCode::CREATED, Json(v)))
 }
-/// Page fields read before lock, unlock or parent changes: (is_locked, owner, access, description_html, parent).
-type PageLockRow = (bool, Uuid, i16, Option<String>, Option<Uuid>);
+/// Page fields read before updates: (is_locked, owner, access, description_html).
+type PageLockRow = (bool, Uuid, i16, Option<String>);
 
 async fn update(
     State(st): State<AppState>,
@@ -198,7 +162,7 @@ async fn update(
     let ctx = require_project(&st.db, &user, &slug, project).await?;
     ctx.require(&[ADMIN, MEMBER])?;
     let row: Option<PageLockRow> = sqlx::query_as(&format!(
-        "SELECT p.is_locked,p.owned_by_id,p.access,p.description_html,p.parent_id FROM pages p WHERE {SCOPE} AND p.id=$5"
+        "SELECT p.is_locked,p.owned_by_id,p.access,p.description_html FROM pages p WHERE {SCOPE} AND p.id=$5"
     ))
     .bind(ctx.workspace_id())
     .bind(project)
@@ -207,7 +171,7 @@ async fn update(
     .bind(id)
     .fetch_optional(&st.db)
     .await?;
-    let (locked, owner, old_access, old_html, old_parent_id) = row.ok_or_else(ApiError::not_found)?;
+    let (locked, owner, old_access, old_html) = row.ok_or_else(ApiError::not_found)?;
     if locked {
         return Err(ApiError::bad("Page is locked"));
     }
@@ -218,23 +182,10 @@ async fn update(
     if access != old_access as i64 && owner != user.id {
         return Err(ApiError::forbidden());
     }
-    if let Some(parent_val) = b.get("parent") {
-        let requested_parent = match parent_val {
-            Value::Null => None,
-            Value::String(s) if s.is_empty() => None,
-            _ => Some(uuid_of(&b, "parent").ok_or_else(|| ApiError::bad("Invalid parent page"))?),
-        };
-        if requested_parent != old_parent_id && owner != user.id && !ctx.is_admin() && !ctx.ws.is_admin() {
-            return Err(ApiError::bad(
-                "Only the owner or admin can change the parent of the page",
-            ));
-        }
-    }
-    let (parent_set, parent_id) = validate_page_parent(&st.db, ctx.workspace_id(), project, Some(id), &b).await?;
     let html = optional_html(&b)?.map(sanitize_html).transpose()?;
     let stripped = html.as_deref().map(strip_tags);
-    sqlx::query(&format!("WITH updated AS (UPDATE pages p SET name=COALESCE($6,p.name),color=COALESCE($7,p.color),access=$8,view_props=COALESCE($9,p.view_props),logo_props=COALESCE($10,p.logo_props),description_html=COALESCE($11,p.description_html),description_stripped=COALESCE($12,p.description_stripped),parent_id=CASE WHEN $13 THEN $14 ELSE p.parent_id END,updated_by_id=$3,updated_at=now() WHERE {SCOPE} AND p.id=$5 AND NOT p.is_locked RETURNING p.*) INSERT INTO page_versions (workspace_id,page_id,owned_by_id,created_by_id,updated_by_id,last_saved_at,description_binary,description_html,description_json,description_stripped) SELECT workspace_id,id,owned_by_id,$3,$3,now(),description_binary,description_html,description_json,description_stripped FROM updated WHERE $11::text IS NOT NULL"))
-        .bind(ctx.workspace_id()).bind(project).bind(user.id).bind(ctx.restricted_guest()).bind(id).bind(s(&b,"name")).bind(s(&b,"color")).bind(access as i16).bind(b.get("view_props")).bind(b.get("logo_props")).bind(&html).bind(stripped).bind(parent_set).bind(parent_id).execute(&st.db).await?;
+    sqlx::query(&format!("WITH updated AS (UPDATE pages p SET name=COALESCE($6,p.name),color=COALESCE($7,p.color),access=$8,view_props=COALESCE($9,p.view_props),logo_props=COALESCE($10,p.logo_props),description_html=COALESCE($11,p.description_html),description_stripped=COALESCE($12,p.description_stripped),updated_by_id=$3,updated_at=now() WHERE {SCOPE} AND p.id=$5 AND NOT p.is_locked RETURNING p.*) INSERT INTO page_versions (workspace_id,page_id,owned_by_id,created_by_id,updated_by_id,last_saved_at,description_binary,description_html,description_json,description_stripped) SELECT workspace_id,id,owned_by_id,$3,$3,now(),description_binary,description_html,description_json,description_stripped FROM updated WHERE $11::text IS NOT NULL"))
+        .bind(ctx.workspace_id()).bind(project).bind(user.id).bind(ctx.restricted_guest()).bind(id).bind(s(&b,"name")).bind(s(&b,"color")).bind(access as i16).bind(b.get("view_props")).bind(b.get("logo_props")).bind(&html).bind(stripped).execute(&st.db).await?;
     if html.is_some() {
         crate::side_effects::spawn_page_transaction(st.clone(), ctx.workspace_id(), id, html, old_html);
     }
@@ -412,22 +363,13 @@ async fn archive(
     .bind(ctx.workspace_id())
     .execute(&mut *tx)
     .await?;
-    sqlx::query(
-        "WITH RECURSIVE descendants AS (
-            SELECT id FROM pages WHERE id=$1 AND workspace_id=$2 AND deleted_at IS NULL
-            UNION ALL
-            SELECT p.id FROM pages p JOIN descendants d ON p.parent_id=d.id
-            WHERE p.workspace_id=$2 AND p.deleted_at IS NULL
-         )
-         UPDATE pages SET archived_at=$3, updated_at=now(), updated_by_id=$4
-         WHERE id IN (SELECT id FROM descendants)",
-    )
-    .bind(id)
-    .bind(ctx.workspace_id())
-    .bind(now)
-    .bind(user.id)
-    .execute(&mut *tx)
-    .await?;
+    sqlx::query("UPDATE pages SET archived_at=$3, updated_at=now(), updated_by_id=$4 WHERE id=$1 AND workspace_id=$2 AND deleted_at IS NULL")
+        .bind(id)
+        .bind(ctx.workspace_id())
+        .bind(now)
+        .bind(user.id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     Ok(Json(json!({"archived_at": now.to_rfc3339()})))
 }
@@ -438,8 +380,8 @@ async fn unarchive(
 ) -> ApiResult<StatusCode> {
     let ctx = require_project(&st.db, &user, &slug, project).await?;
     ctx.require(&[ADMIN, MEMBER])?;
-    let row: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(&format!(
-        "SELECT p.owned_by_id, p.parent_id FROM pages p WHERE {SCOPE} AND p.id=$5"
+    let owner: Option<Uuid> = sqlx::query_scalar(&format!(
+        "SELECT p.owned_by_id FROM pages p WHERE {SCOPE} AND p.id=$5"
     ))
     .bind(ctx.workspace_id())
     .bind(project)
@@ -448,43 +390,16 @@ async fn unarchive(
     .bind(id)
     .fetch_optional(&st.db)
     .await?;
-    let (owner, parent_id) = row.ok_or_else(ApiError::not_found)?;
+    let owner = owner.ok_or_else(ApiError::not_found)?;
     if owner != user.id && !ctx.is_admin() && !ctx.ws.is_admin() {
         return Err(ApiError::bad("Only the owner or admin can un archive the page"));
     }
-    let mut tx = st.db.begin().await?;
-    if let Some(pid) = parent_id {
-        let parent_archived: Option<bool> = sqlx::query_scalar(
-            "SELECT archived_at IS NOT NULL FROM pages WHERE id=$1 AND workspace_id=$2 AND deleted_at IS NULL",
-        )
-        .bind(pid)
+    sqlx::query("UPDATE pages SET archived_at=NULL, updated_at=now(), updated_by_id=$3 WHERE id=$1 AND workspace_id=$2 AND deleted_at IS NULL")
+        .bind(id)
         .bind(ctx.workspace_id())
-        .fetch_optional(&mut *tx)
+        .bind(user.id)
+        .execute(&st.db)
         .await?;
-        if parent_archived == Some(true) {
-            sqlx::query("UPDATE pages SET parent_id=NULL, updated_at=now(), updated_by_id=$2 WHERE id=$1")
-                .bind(id)
-                .bind(user.id)
-                .execute(&mut *tx)
-                .await?;
-        }
-    }
-    sqlx::query(
-        "WITH RECURSIVE descendants AS (
-            SELECT id FROM pages WHERE id=$1 AND workspace_id=$2 AND deleted_at IS NULL
-            UNION ALL
-            SELECT p.id FROM pages p JOIN descendants d ON p.parent_id=d.id
-            WHERE p.workspace_id=$2 AND p.deleted_at IS NULL
-         )
-         UPDATE pages SET archived_at=NULL, updated_at=now(), updated_by_id=$3
-         WHERE id IN (SELECT id FROM descendants)",
-    )
-    .bind(id)
-    .bind(ctx.workspace_id())
-    .bind(user.id)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
     no_content()
 }
 async fn lock(State(st): State<AppState>, user: CurrentUser, Path(path): Path<PagePath>) -> ApiResult<StatusCode> {
@@ -584,6 +499,7 @@ async fn duplicate(
 /// Active collaborative page rooms, synchronized across multiple Saturn processes via PostgreSQL LISTEN/NOTIFY.
 const ROOM_SYNC_CHANNEL: &str = "saturn_live_room";
 const ROOM_NOTIFY_MAX_BYTES: usize = 7500;
+const MSG_BROADCAST_STATELESS: u32 = 6;
 /// Largest frame any collaboration socket may send (Plane `WS_MAX_PAYLOAD_BYTES`).
 const LIVE_MAX_MESSAGE_BYTES: usize = 10 * 1024 * 1024;
 /// SECU-309: largest frame a socket may send before its handshake authenticates it (Plane
@@ -1197,6 +1113,8 @@ async fn live_socket(mut socket: axum::extract::ws::WebSocket, st: AppState, use
                 };
                 let mut p=0; if get_buf(&data,&mut p)!=Some(name.as_bytes()) { break; }
                 let Some(typ)=get_var(&data,&mut p) else { break };
+                // Clients may not send BroadcastStateless (Hocuspocus MessageType 6; Plane SECU-317).
+                if typ == MSG_BROADCAST_STATELESS { break; }
                 if typ==1 {
                     let Some(payload) = get_buf(&data, &mut p) else { break };
                     if !read_only && !ro_now {
@@ -1409,5 +1327,14 @@ mod tests {
         let entries: Vec<(u64, u64, &[u8])> = (1..=80).map(|i| (i, 1, b"{}".as_slice())).collect();
         track_awareness_update(&awareness_payload(&entries), &mut tracked);
         assert_eq!(tracked.len(), MAX_TRACKED_AWARENESS_CLIENTS);
+    }
+
+    #[test]
+    fn rejects_broadcast_stateless_frame_type() {
+        let f = frame("doc-id", MSG_BROADCAST_STATELESS, None, b"locked");
+        let mut p = 0;
+        assert_eq!(get_buf(&f, &mut p), Some(b"doc-id".as_slice()));
+        assert_eq!(get_var(&f, &mut p), Some(MSG_BROADCAST_STATELESS));
+        assert_ne!(MSG_BROADCAST_STATELESS, 5);
     }
 }

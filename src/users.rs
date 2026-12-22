@@ -309,9 +309,8 @@ async fn update_me(State(st): State<AppState>, user: CurrentUser, Json(b): Json<
         sqlx::query_scalar(&format!(
             "UPDATE users u SET first_name = COALESCE($2, first_name), last_name = COALESCE($3, last_name),
                 display_name = COALESCE($4, display_name), user_timezone = COALESCE($5, user_timezone),
-                avatar = COALESCE($6, avatar),
-                cover_image = CASE WHEN $8 THEN NULL ELSE COALESCE($7, cover_image) END,
-                cover_image_asset_id = CASE WHEN $8 THEN NULL ELSE cover_image_asset_id END,
+                cover_image = CASE WHEN $7 THEN NULL ELSE COALESCE($6, cover_image) END,
+                cover_image_asset_id = CASE WHEN $7 THEN NULL ELSE cover_image_asset_id END,
                 updated_at = now()
              WHERE u.id = $1 RETURNING {USER_ME_JSON}"
         ))
@@ -320,7 +319,6 @@ async fn update_me(State(st): State<AppState>, user: CurrentUser, Json(b): Json<
         .bind(s(&b, "last_name"))
         .bind(s(&b, "display_name"))
         .bind(s(&b, "user_timezone"))
-        .bind(s(&b, "avatar"))
         .bind(new_cover)
         .bind(clear_cover),
         &st.db,
@@ -566,19 +564,25 @@ async fn account_delete(State(st): State<AppState>, user: CurrentUser, Path(pk):
 }
 
 /// Increment a fixed-window counter kept in `saturn_magic_codes` (same pattern as the sign-up code issue count).
-async fn bump_counter(db: &PgPool, key: &str) -> Result<i32, ApiError> {
+async fn bump_counter_window(db: &PgPool, key: &str, window_secs: i64) -> Result<i32, ApiError> {
     let (n,): (i32,) = sqlx::query_as(
-        "INSERT INTO saturn_magic_codes (key, token, attempts, expires_at) VALUES ($1, '', 1, now() + interval '1 hour')
+        "INSERT INTO saturn_magic_codes (key, token, attempts, expires_at)
+         VALUES ($1, '', 1, now() + make_interval(secs => $2))
          ON CONFLICT (key) DO UPDATE SET
             attempts = CASE WHEN saturn_magic_codes.expires_at <= now() THEN 1 ELSE saturn_magic_codes.attempts + 1 END,
-            expires_at = CASE WHEN saturn_magic_codes.expires_at <= now() THEN now() + interval '1 hour'
+            expires_at = CASE WHEN saturn_magic_codes.expires_at <= now() THEN now() + make_interval(secs => $2)
                               ELSE saturn_magic_codes.expires_at END
          RETURNING attempts",
     )
     .bind(key)
+    .bind(window_secs as f64)
     .fetch_one(db)
     .await?;
     Ok(n)
+}
+
+async fn bump_counter(db: &PgPool, key: &str) -> Result<i32, ApiError> {
+    bump_counter_window(db, key, 3600).await
 }
 
 /// Plane's throttle answers 429 (DRF `Throttled`).
@@ -623,7 +627,7 @@ async fn generate_email_code(State(st): State<AppState>, user: CurrentUser, Json
     if bump_counter(&st.db, &format!("email_change_issued:{email}")).await? > 5 {
         return Err(throttled());
     }
-    let token = format!("{:06}", rand::thread_rng().gen_range(100000..1000000));
+    let token = format!("{:08}", rand::thread_rng().gen_range(10_000_000..100_000_000));
     sqlx::query(
         "INSERT INTO saturn_magic_codes (key, token, attempts, expires_at)
          VALUES ($1, $2, 0, now() + interval '10 minutes')
@@ -668,6 +672,26 @@ async fn update_email(
     let Some((expected, attempts)) = record else {
         return Err(ApiError::bad("Verification code has expired or is invalid"));
     };
+    // Only a comparison against a live code spends the per-target budget (20 guesses / 24h).
+    let (guesses,): (i32,) = sqlx::query_as(
+        "INSERT INTO saturn_magic_codes (key, token, attempts, expires_at)
+         VALUES ($1, '', 1, now() + interval '24 hours')
+         ON CONFLICT (key) DO UPDATE SET
+            attempts = CASE WHEN saturn_magic_codes.expires_at <= now() THEN 1 ELSE saturn_magic_codes.attempts + 1 END,
+            expires_at = CASE WHEN saturn_magic_codes.expires_at <= now() THEN now() + interval '24 hours'
+                              ELSE saturn_magic_codes.expires_at END
+         RETURNING attempts",
+    )
+    .bind(format!("email_update_guesses:{email}"))
+    .fetch_one(&mut *tx)
+    .await?;
+    if guesses > 20 {
+        tx.commit().await?;
+        return Err(ApiError(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"error": "Too many verification attempts. Please try again later."}),
+        ));
+    }
     if !token_matches(&expected, &code) {
         if attempts + 1 >= 5 {
             sqlx::query("DELETE FROM saturn_magic_codes WHERE key = $1")

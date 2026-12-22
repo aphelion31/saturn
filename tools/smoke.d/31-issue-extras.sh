@@ -30,3 +30,20 @@ jq -e --arg user "$DUSER" --arg label "$DLABEL" --arg cycle "$DCYCLE" --arg modu
 call POST "/api/workspaces/$SLUG/draft-issues/" '{}'
 DRAFT=$(field '.id')
 call DELETE "/api/workspaces/$SLUG/draft-issues/$DRAFT/"
+
+# Plane #10592: bulk issue-dates caps at 500 items and deduplicates by id
+too_many=$(jq -cn --arg id "$EXTRA_ISSUE" '{updates:[range(501) | {id:$id,start_date:"2026-02-01"}]}')
+code=$(curl -s -b "$jar" -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d "$too_many" "$BASE$EXTRA_BASE/issue-dates/")
+[[ "$code" == 400 ]] || { echo "✖ Plane #10592: >500 issue-dates -> $code (expected 400)" >&2; exit 1; }
+call POST "$EXTRA_BASE/issue-dates/" "{\"updates\":[{\"id\":\"$EXTRA_ISSUE\",\"start_date\":\"2026-03-01\"},{\"id\":\"$EXTRA_ISSUE\",\"start_date\":\"2026-03-05\"}]}"
+call GET "$EXTRA_BASE/issues/$EXTRA_ISSUE/"
+[[ "$(field '.start_date')" == "2026-03-05" ]] || { echo "✖ Plane #10592: duplicate issue-dates last-wins failed" >&2; exit 1; }
+echo "✔ Plane #10592: issue-dates capped at 500 and deduped"
+
+# Plane #10591: skip_activity=true still records activity when non-description field changes
+DB_EXT=${DATABASE_URL:-postgres://localhost/saturn}
+before_cnt=$(psql "$DB_EXT" -Atc "SELECT count(*) FROM issue_activities WHERE issue_id='$EXTRA_ISSUE' AND field='name'")
+call PATCH "$EXTRA_BASE/issues/$EXTRA_ISSUE/" '{"name":"Extras Renamed","description_html":"<p>skip</p>","skip_activity":true}'
+after_cnt=$(psql "$DB_EXT" -Atc "SELECT count(*) FROM issue_activities WHERE issue_id='$EXTRA_ISSUE' AND field='name'")
+[[ "$after_cnt" -gt "$before_cnt" ]] || { echo "✖ Plane #10591: skip_activity suppressed name activity ($before_cnt -> $after_cnt)" >&2; exit 1; }
+echo "✔ Plane #10591: skip_activity honoured only for description-only updates"

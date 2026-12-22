@@ -457,7 +457,6 @@ pub const PLANE_FKS: &[(&str, &str, &str, OnDelete)] = &[
     ("page_versions", "workspace_id", "workspaces", OnDelete::Cascade),
     ("pages", "created_by_id", "users", OnDelete::SetNull),
     ("pages", "owned_by_id", "users", OnDelete::Cascade),
-    ("pages", "parent_id", "pages", OnDelete::Cascade),
     ("pages", "updated_by_id", "users", OnDelete::SetNull),
     ("pages", "workspace_id", "workspaces", OnDelete::Cascade),
     ("profiles", "user_id", "users", OnDelete::Cascade),

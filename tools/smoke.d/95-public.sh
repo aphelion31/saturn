@@ -80,6 +80,10 @@ call PATCH "/api/public/assets/v2/anchor/$ANCHOR/$PUB_ASSET_ID/" '{}'
 unbound_code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/public/assets/v2/anchor/$ANCHOR/$PUB_ASSET_ID/")
 [[ "$unbound_code" == 404 ]] || { echo "✖ unbound public asset download -> $unbound_code (expected 404)" >&2; exit 1; }
 echo "✔ Plane #10428: unbound public COMMENT_DESCRIPTION asset rejected -> 404"
+# Plane #10681: signed-in uploader can fetch their own unbound COMMENT_DESCRIPTION asset
+uploader_code=$(curl -s -b "$jar" -o /dev/null -w '%{http_code}' "$BASE/api/public/assets/v2/anchor/$ANCHOR/$PUB_ASSET_ID/")
+[[ "$uploader_code" == 200 ]] || { echo "✖ Plane #10681: uploader GET unbound comment asset -> $uploader_code (expected 200)" >&2; exit 1; }
+echo "✔ Plane #10681: uploader GET unbound COMMENT_DESCRIPTION asset -> 200"
 
 # Plane #10099: public Space asset writes scoped to the uploader. A second user (same password hash as the
 # smoke admin) is created here so the check does not depend on how the database was seeded.
@@ -91,16 +95,19 @@ code=$(curl -s -b "$other_jar" -o /dev/null -w '%{http_code}' -X PATCH "$BASE/ap
 [[ "$code" == 404 ]] || { echo "✖ other user PATCH public asset -> $code (expected 404)" >&2; exit 1; }
 code=$(curl -s -b "$other_jar" -o /dev/null -w '%{http_code}' -X DELETE "$BASE/api/public/assets/v2/anchor/$ANCHOR/$PUB_ASSET_ID/")
 [[ "$code" == 404 ]] || { echo "✖ other user DELETE public asset -> $code (expected 404)" >&2; exit 1; }
+code=$(curl -s -b "$other_jar" -o /dev/null -w '%{http_code}' "$BASE/api/public/assets/v2/anchor/$ANCHOR/$PUB_ASSET_ID/")
+[[ "$code" == 404 ]] || { echo "✖ Plane #10681: other user GET unbound comment asset -> $code (expected 404)" >&2; exit 1; }
 code=$(curl -s -b "$other_jar" -o /dev/null -w '%{http_code}' -X POST "$BASE/api/public/assets/v2/anchor/$ANCHOR/restore/$PUB_ASSET_ID/")
 [[ "$code" == 404 ]] || { echo "✖ other user restore public asset -> $code (expected 404)" >&2; exit 1; }
 
-# Plane #10402: project anchor lookup restricted to active project members
+# Plane #10731 (reverts #10402): anonymous anchor lookup allowed for published boards; unpublished -> 404
 call GET "/api/public/workspaces/$SLUG/projects/$PROJECT/anchor/"
 [[ "$(field '.anchor')" == "$ANCHOR" ]] || { echo "✖ member anchor lookup mismatch" >&2; exit 1; }
 anon_out=$(curl -s -w '\n%{http_code}' "$BASE/api/public/workspaces/$SLUG/projects/$PROJECT/anchor/")
 anon_code=${anon_out##*$'\n'}
 anon_body=${anon_out%$'\n'*}
-[[ "$anon_code" == 401 && "$anon_body" != *'"anchor"'* ]] || { echo "✖ anonymous anchor lookup -> $anon_code $anon_body" >&2; exit 1; }
+[[ "$anon_code" == 200 ]] && jq -e --arg a "$ANCHOR" '.anchor == $a' <<<"$anon_body" >/dev/null \
+  || { echo "✖ Plane #10731: anonymous anchor lookup -> $anon_code $anon_body" >&2; exit 1; }
 ANCHOR_WS_ID=$(psql "$DB" -X -q -Atc "SELECT workspace_id FROM projects WHERE id='$PROJECT'")
 UNPUB_PROJ=$(psql "$DB" -X -q -Atc "
   WITH u AS (SELECT id FROM users WHERE email='$other_email'),
@@ -109,17 +116,35 @@ UNPUB_PROJ=$(psql "$DB" -X -q -Atc "
   pm AS (INSERT INTO project_members (id, workspace_id, project_id, member_id, role, is_active, sort_order, created_at, updated_at) SELECT gen_random_uuid(), '$ANCHOR_WS_ID', p.id, u.id, 15, true, 65535, now(), now() FROM p, u)
   SELECT id FROM p
 ")
-pub_404=$(curl -s -b "$other_jar" -w '\n%{http_code}' "$BASE/api/public/workspaces/$SLUG/projects/$PROJECT/anchor/")
-unpub_404=$(curl -s -b "$other_jar" -w '\n%{http_code}' "$BASE/api/public/workspaces/$SLUG/projects/$UNPUB_PROJ/anchor/")
-[[ "${pub_404##*$'\n'}" == 404 && "${unpub_404##*$'\n'}" == 404 && "${pub_404%$'\n'*}" == "${unpub_404%$'\n'*}" ]] || {
-  echo "✖ non-member anchor lookup response differs from unpublished: $pub_404 vs $unpub_404" >&2
-  exit 1
-}
-psql "$DB" -X -q -c "INSERT INTO project_members (id, workspace_id, project_id, member_id, role, is_active, sort_order, created_at, updated_at) SELECT gen_random_uuid(), '$ANCHOR_WS_ID', '$PROJECT', id, 15, false, 65535, now(), now() FROM users WHERE email='$other_email'"
-inact_code=$(curl -s -b "$other_jar" -o /dev/null -w '%{http_code}' "$BASE/api/public/workspaces/$SLUG/projects/$PROJECT/anchor/")
-[[ "$inact_code" == 404 ]] || { echo "✖ inactive member anchor lookup -> $inact_code (expected 404)" >&2; exit 1; }
-psql "$DB" -X -q -c "DELETE FROM project_members WHERE project_id IN ('$PROJECT', '$UNPUB_PROJ') AND member_id=(SELECT id FROM users WHERE email='$other_email'); DELETE FROM workspace_members WHERE workspace_id='$ANCHOR_WS_ID' AND member_id=(SELECT id FROM users WHERE email='$other_email'); DELETE FROM projects WHERE id='$UNPUB_PROJ';"
-echo "✔ Plane #10402: project anchor lookup restricted to active project members"
+unpub_code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/api/public/workspaces/$SLUG/projects/$UNPUB_PROJ/anchor/")
+[[ "$unpub_code" == 404 ]] || { echo "✖ Plane #10731: unpublished anon anchor lookup -> $unpub_code (expected 404)" >&2; exit 1; }
+unpub_mem_code=$(curl -s -b "$other_jar" -o /dev/null -w '%{http_code}' "$BASE/api/public/workspaces/$SLUG/projects/$UNPUB_PROJ/anchor/")
+[[ "$unpub_mem_code" == 404 ]] || { echo "✖ Plane #10731: unpublished member anchor lookup -> $unpub_mem_code (expected 404)" >&2; exit 1; }
+psql "$DB" -X -q -c "DELETE FROM project_members WHERE project_id = '$UNPUB_PROJ'; DELETE FROM workspace_members WHERE workspace_id='$ANCHOR_WS_ID' AND member_id=(SELECT id FROM users WHERE email='$other_email'); DELETE FROM projects WHERE id='$UNPUB_PROJ';"
+echo "✔ Plane #10731: anonymous anchor lookup allowed for published boards, 404 for unpublished"
+
+# Plane #10584/#10785: public DELETE and bulk bind reject ISSUE_DESCRIPTION assets -> 404
+if [[ -n "${PUB_ISSUE:-}" ]]; then
+  call POST "/api/assets/v2/workspaces/$SLUG/projects/$PROJECT/" "{\"name\":\"idesc.png\",\"type\":\"image/png\",\"size\":5,\"entity_type\":\"ISSUE_DESCRIPTION\",\"entity_identifier\":\"$PUB_ISSUE\"}"
+  IDESC_ASSET=$(field '.asset_id')
+  IDESC_TOK=$(field '.upload_data.fields.token')
+  curl -s -o /dev/null -F "token=$IDESC_TOK" -F "file=@-;filename=idesc.png" "$BASE/api/assets/v2/upload/$IDESC_ASSET/" <<< "idesc"
+  call PATCH "/api/assets/v2/workspaces/$SLUG/projects/$PROJECT/$IDESC_ASSET/" '{}'
+  code=$(curl -s -b "$jar" -o /dev/null -w '%{http_code}' -X DELETE "$BASE/api/public/assets/v2/anchor/$ANCHOR/$IDESC_ASSET/")
+  [[ "$code" == 404 ]] || { echo "✖ Plane #10584: public DELETE ISSUE_DESCRIPTION asset -> $code (expected 404)" >&2; exit 1; }
+  if [[ -n "${PUB_COMMENT_ID:-}" ]]; then
+    code=$(curl -s -b "$jar" -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d "{\"asset_ids\":[\"$IDESC_ASSET\"]}" "$BASE/api/public/assets/v2/anchor/$ANCHOR/$PUB_COMMENT_ID/bulk/")
+    [[ "$code" == 404 ]] || { echo "✖ Plane #10785: public bulk bind ISSUE_DESCRIPTION asset -> $code (expected 404)" >&2; exit 1; }
+  fi
+  call DELETE "/api/assets/v2/workspaces/$SLUG/projects/$PROJECT/$IDESC_ASSET/"
+  echo "✔ Plane #10584/#10785: public DELETE/bulk reject ISSUE_DESCRIPTION assets -> 404"
+fi
+
+# Plane #10593: ?subscriber=<uuid> ignored on public issues list
+pub_all=$(curl -fsS "$BASE/api/public/anchor/$ANCHOR/issues/" | jq -c '.results | length')
+pub_sub=$(curl -fsS "$BASE/api/public/anchor/$ANCHOR/issues/?subscriber=00000000-0000-0000-0000-000000000099" | jq -c '.results | length')
+[[ "$pub_all" == "$pub_sub" ]] || { echo "✖ Plane #10593: ?subscriber filtered public issues ($pub_all vs $pub_sub)" >&2; exit 1; }
+echo "✔ Plane #10593: subscriber filter ignored on public issues list"
 
 echo "✔ Plane #10099: public Space asset writes scoped to uploader"
 

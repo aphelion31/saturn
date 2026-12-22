@@ -12,12 +12,70 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use dashmap::DashMap;
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
+use std::sync::OnceLock;
+use std::time::Instant;
 use uuid::Uuid;
 
 use crate::common::*;
+
+const ASSET_USER_RATE_LIMIT: u32 = 60;
+const ASSET_DUP_RATE_LIMIT: u32 = 5;
+const ASSET_RATE_WINDOW_SECS: f64 = 60.0;
+
+static ASSET_USER_BUCKETS: OnceLock<DashMap<String, (u32, Instant)>> = OnceLock::new();
+static ASSET_DUP_BUCKETS: OnceLock<DashMap<String, (u32, Instant)>> = OnceLock::new();
+
+fn check_asset_bucket(
+    buckets: &DashMap<String, (u32, Instant)>,
+    key: String,
+    limit: u32,
+    now: Instant,
+) -> bool {
+    if buckets.len() > 10_000 {
+        buckets.retain(|_, (_, start)| now.duration_since(*start).as_secs_f64() < ASSET_RATE_WINDOW_SECS);
+    }
+    let mut entry = buckets.entry(key).or_insert((0, now));
+    if now.duration_since(entry.1).as_secs_f64() >= ASSET_RATE_WINDOW_SECS {
+        entry.0 = 0;
+        entry.1 = now;
+    }
+    if entry.0 >= limit {
+        return false;
+    }
+    entry.0 += 1;
+    true
+}
+
+fn asset_throttled() -> ApiError {
+    ApiError(
+        StatusCode::TOO_MANY_REQUESTS,
+        json!({"detail": "Request was throttled. Try again later."}),
+    )
+}
+
+fn check_asset_user_throttle(user_id: Uuid) -> Result<(), ApiError> {
+    let ok = check_asset_bucket(
+        ASSET_USER_BUCKETS.get_or_init(DashMap::new),
+        format!("asset_user:{user_id}"),
+        ASSET_USER_RATE_LIMIT,
+        Instant::now(),
+    );
+    if ok { Ok(()) } else { Err(asset_throttled()) }
+}
+
+fn check_asset_dup_throttle(user_id: Uuid, asset_id: Uuid) -> Result<(), ApiError> {
+    let ok = check_asset_bucket(
+        ASSET_DUP_BUCKETS.get_or_init(DashMap::new),
+        format!("asset_dup:{user_id}:{asset_id}"),
+        ASSET_DUP_RATE_LIMIT,
+        Instant::now(),
+    );
+    if ok { Ok(()) } else { Err(asset_throttled()) }
+}
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -197,6 +255,11 @@ async fn insert_asset(st: &AppState, a: NewAsset<'_>, b: &Value) -> ApiResult {
             "error": "Invalid file type. Only JPEG, PNG, WebP, JPG and GIF files are allowed.", "status": false
         })));
     }
+    if !a.images_only && !crate::api_v1_assets::MIME.contains(&typ) {
+        return Err(ApiError::bad_body(json!({
+            "error": "Invalid file type.", "status": false
+        })));
+    }
     let size = b
         .get("size")
         .and_then(Value::as_f64)
@@ -292,17 +355,22 @@ async fn can_bind_asset(
         "ISSUE_ATTACHMENT" | "ISSUE_DESCRIPTION" => {
             "SELECT EXISTS (
             SELECT 1 FROM issues i
+            JOIN projects pr ON pr.id = i.project_id AND pr.workspace_id = i.workspace_id AND pr.deleted_at IS NULL
             JOIN project_members pm ON pm.project_id = i.project_id AND pm.workspace_id = i.workspace_id
             WHERE i.id = $1 AND i.workspace_id = $2 AND i.deleted_at IS NULL
               AND pm.member_id = $3 AND pm.is_active AND pm.deleted_at IS NULL
+              AND (pm.role > 5 OR COALESCE(pr.guest_view_all_features, false) OR i.created_by_id = $3)
               AND ($4::uuid IS NULL OR i.project_id = $4))"
         }
         "COMMENT_DESCRIPTION" => {
             "SELECT EXISTS (
             SELECT 1 FROM issue_comments ic
+            JOIN issues i ON i.id = ic.issue_id AND i.deleted_at IS NULL
+            JOIN projects pr ON pr.id = ic.project_id AND pr.workspace_id = ic.workspace_id AND pr.deleted_at IS NULL
             JOIN project_members pm ON pm.project_id = ic.project_id AND pm.workspace_id = ic.workspace_id
             WHERE ic.id = $1 AND ic.workspace_id = $2 AND ic.deleted_at IS NULL
               AND pm.member_id = $3 AND pm.is_active AND pm.deleted_at IS NULL
+              AND (pm.role > 5 OR COALESCE(pr.guest_view_all_features, false) OR i.created_by_id = $3)
               AND ($4::uuid IS NULL OR ic.project_id = $4))"
         }
         "PAGE_DESCRIPTION" => {
@@ -331,6 +399,7 @@ async fn create_workspace_asset(
     Path(slug): Path<String>,
     Json(b): Json<Value>,
 ) -> ApiResult {
+    check_asset_user_throttle(user.id)?;
     let ws = require_workspace(&st.db, &user, &slug).await?;
     let entity_type = s(&b, "entity_type").unwrap_or("");
     if entity_type == "WORKSPACE_LOGO" && !ws.is_admin() {
@@ -443,6 +512,7 @@ async fn create_project_asset(
     Path((slug, project_id)): Path<(String, Uuid)>,
     Json(b): Json<Value>,
 ) -> ApiResult {
+    check_asset_user_throttle(user.id)?;
     let p = require_project(&st.db, &user, &slug, project_id).await?;
     p.require(&[ADMIN, MEMBER, GUEST])?;
     let entity_type = s(&b, "entity_type").unwrap_or("");
@@ -486,6 +556,7 @@ pub(crate) async fn create_user_asset(
     user: CurrentUser,
     Json(b): Json<Value>,
 ) -> ApiResult {
+    check_asset_user_throttle(user.id)?;
     let entity_type = s(&b, "entity_type").unwrap_or("");
     if !matches!(entity_type, "USER_AVATAR" | "USER_COVER") {
         return Err(ApiError::bad_body(
@@ -871,7 +942,7 @@ async fn soft_delete(st: &AppState, asset_id: Uuid, entity_type: &str) -> Result
     let sql = match entity_type {
         "WORKSPACE_LOGO" => "UPDATE workspaces SET logo_asset_id = NULL WHERE logo_asset_id = $1",
         "PROJECT_COVER" => "UPDATE projects SET cover_image_asset_id = NULL WHERE cover_image_asset_id = $1",
-        "USER_AVATAR" => "UPDATE users SET avatar_asset_id = NULL WHERE avatar_asset_id = $1",
+        "USER_AVATAR" => "UPDATE users SET avatar = '', avatar_asset_id = NULL, updated_at = now() WHERE avatar_asset_id = $1",
         "USER_COVER" => "UPDATE users SET cover_image_asset_id = NULL WHERE cover_image_asset_id = $1",
         _ => return Ok(()),
     };
@@ -908,64 +979,64 @@ pub(crate) async fn asset_project_accessible(
     asset_id: Uuid,
     workspace_id: Uuid,
 ) -> Result<bool, ApiError> {
-    type AssetOwnerRow = (
-        Option<String>,
-        Option<Uuid>,
-        Option<Uuid>,
-        Option<Uuid>,
-        Option<Uuid>,
-        Option<Uuid>,
-        Option<Uuid>,
-        Option<Uuid>,
-        Option<Uuid>,
-        Option<Uuid>,
-        Option<Uuid>,
-    );
+    #[derive(sqlx::FromRow)]
+    struct AssetOwnerRow {
+        entity_type: Option<String>,
+        created_by_id: Option<Uuid>,
+        draft_issue_id: Option<Uuid>,
+        project_id: Option<Uuid>,
+        issue_id: Option<Uuid>,
+        comment_id: Option<Uuid>,
+        page_id: Option<Uuid>,
+        issue_project_id: Option<Uuid>,
+        issue_created_by_id: Option<Uuid>,
+        comment_project_id: Option<Uuid>,
+        comment_issue_created_by_id: Option<Uuid>,
+        page_project_id: Option<Uuid>,
+        page_access: Option<i16>,
+        page_owned_by_id: Option<Uuid>,
+    }
     let row: Option<AssetOwnerRow> = sqlx::query_as(
-        "SELECT f.entity_type, f.created_by_id, f.draft_issue_id, f.project_id, f.issue_id, f.comment_id,
-                i.project_id, i.created_by_id, c.project_id, ci.created_by_id,
+        "SELECT f.entity_type, f.created_by_id, f.draft_issue_id, f.project_id, f.issue_id, f.comment_id, f.page_id,
+                i.project_id AS issue_project_id, i.created_by_id AS issue_created_by_id,
+                c.project_id AS comment_project_id, ci.created_by_id AS comment_issue_created_by_id,
                 (SELECT pp.project_id FROM project_pages pp
-                 WHERE pp.page_id = f.page_id AND pp.deleted_at IS NULL LIMIT 1)
+                 WHERE pp.page_id = f.page_id AND pp.deleted_at IS NULL LIMIT 1) AS page_project_id,
+                pg.access AS page_access, pg.owned_by_id AS page_owned_by_id
          FROM file_assets f
          LEFT JOIN issues i ON i.id = f.issue_id
          LEFT JOIN issue_comments c ON c.id = f.comment_id
          LEFT JOIN issues ci ON ci.id = c.issue_id
+         LEFT JOIN pages pg ON pg.id = f.page_id
          WHERE f.id = $1 AND f.workspace_id = $2",
     )
     .bind(asset_id)
     .bind(workspace_id)
     .fetch_optional(db)
     .await?;
-    let Some((
-        entity_type,
-        created_by_id,
-        draft_issue_id,
-        project_id,
-        issue_id,
-        comment_id,
-        issue_project_id,
-        issue_created_by_id,
-        comment_project_id,
-        comment_issue_created_by_id,
-        page_project_id,
-    )) = row
-    else {
+    let Some(r) = row else {
         return Ok(false);
     };
 
-    if draft_issue_id.is_some()
+    if r.draft_issue_id.is_some()
         || matches!(
-            entity_type.as_deref(),
+            r.entity_type.as_deref(),
             Some("DRAFT_ISSUE_ATTACHMENT" | "DRAFT_ISSUE_DESCRIPTION")
         )
     {
-        return Ok(created_by_id == Some(user_id));
+        return Ok(r.created_by_id == Some(user_id));
     }
 
-    let Some(effective_project) = project_id
-        .or(issue_project_id)
-        .or(comment_project_id)
-        .or(page_project_id)
+    // The join also resolves archived or deleted pages (Plane SECU-807).
+    if r.page_access == Some(1) && r.page_owned_by_id != Some(user_id) {
+        return Ok(false);
+    }
+
+    let Some(effective_project) = r
+        .project_id
+        .or(r.issue_project_id)
+        .or(r.comment_project_id)
+        .or(r.page_project_id)
     else {
         return Ok(true);
     };
@@ -989,13 +1060,16 @@ pub(crate) async fn asset_project_accessible(
     if role != GUEST || guest_view_all {
         return Ok(true);
     }
-    if issue_id.is_some() {
-        return Ok(issue_created_by_id == Some(user_id));
+    if r.issue_id.is_some() {
+        return Ok(r.issue_created_by_id == Some(user_id));
     }
-    if comment_id.is_some() {
-        return Ok(comment_issue_created_by_id == Some(user_id));
+    if r.comment_id.is_some() {
+        return Ok(r.comment_issue_created_by_id == Some(user_id));
     }
-    Ok(entity_type.as_deref() == Some("PROJECT_COVER"))
+    if r.page_id.is_some() {
+        return Ok(r.page_owned_by_id == Some(user_id));
+    }
+    Ok(r.entity_type.as_deref() == Some("PROJECT_COVER"))
 }
 
 /// Members of the workspace may read its assets; project-scoped assets need project membership and guest visibility.
@@ -1115,6 +1189,8 @@ async fn duplicate_asset(
     Path((slug, id)): Path<(String, Uuid)>,
     Json(b): Json<Value>,
 ) -> ApiResult {
+    check_asset_dup_throttle(user.id, id)?;
+    check_asset_user_throttle(user.id)?;
     let ws = require_workspace(&st.db, &user, &slug).await?;
     let entity_type = s(&b, "entity_type").unwrap_or("");
     if !ENTITY_TYPES.contains(&entity_type) {
@@ -1636,6 +1712,19 @@ pub(crate) async fn can_modify_file_asset(
     {
         return Ok(asset.created_by_id == Some(user_id));
     }
+    // A private page's files are its owner's alone, including deleted pages (Plane SECU-807).
+    if let Some(page_id) = asset.page_id {
+        let forbidden_private: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pages WHERE id = $1 AND access = 1 AND owned_by_id IS DISTINCT FROM $2)",
+        )
+        .bind(page_id)
+        .bind(user_id)
+        .fetch_one(db)
+        .await?;
+        if forbidden_private {
+            return Ok(false);
+        }
+    }
     let project_ids = if let Some(pid) = asset.project_id {
         vec![pid]
     } else {
@@ -1830,6 +1919,10 @@ fn legacy_asset_access_sql(user_param: &str) -> String {
         "CASE
             WHEN f.draft_issue_id IS NOT NULL OR f.entity_type IN ('DRAFT_ISSUE_ATTACHMENT', 'DRAFT_ISSUE_DESCRIPTION')
                 THEN f.created_by_id = {user_param}
+            WHEN f.page_id IS NOT NULL AND EXISTS (
+                SELECT 1 FROM pages pg WHERE pg.id = f.page_id AND pg.access = 1 AND pg.owned_by_id IS DISTINCT FROM {user_param}
+            )
+                THEN false
             ELSE COALESCE(
                 f.project_id,
                 (SELECT i.project_id FROM issues i WHERE i.id = f.issue_id),
@@ -1855,6 +1948,9 @@ fn legacy_asset_access_sql(user_param: &str) -> String {
                           SELECT 1 FROM issue_comments ic
                           JOIN issues i ON i.id = ic.issue_id
                           WHERE ic.id = f.comment_id AND i.created_by_id = {user_param}
+                      ))
+                      OR (f.issue_id IS NULL AND f.comment_id IS NULL AND f.page_id IS NOT NULL AND EXISTS (
+                          SELECT 1 FROM pages pg WHERE pg.id = f.page_id AND pg.owned_by_id = {user_param}
                       ))
                       OR (f.issue_id IS NULL AND f.comment_id IS NULL AND f.entity_type = 'PROJECT_COVER')
                   )
@@ -2156,5 +2252,40 @@ mod tests {
         assert_eq!(token("k", a), token("k", a));
         assert_ne!(token("k", a), token("k", Uuid::new_v4()));
         assert_ne!(token("k", a), token("other", a));
+    }
+
+    #[test]
+    fn asset_throttle_is_per_user_and_capped() {
+        let buckets = DashMap::new();
+        let now = Instant::now();
+        let u1 = Uuid::new_v4();
+        let u2 = Uuid::new_v4();
+        let asset = Uuid::new_v4();
+        for _ in 0..ASSET_DUP_RATE_LIMIT {
+            assert!(check_asset_bucket(
+                &buckets,
+                format!("asset_dup:{u1}:{asset}"),
+                ASSET_DUP_RATE_LIMIT,
+                now
+            ));
+        }
+        assert!(!check_asset_bucket(
+            &buckets,
+            format!("asset_dup:{u1}:{asset}"),
+            ASSET_DUP_RATE_LIMIT,
+            now
+        ));
+        assert!(check_asset_bucket(
+            &buckets,
+            format!("asset_dup:{u2}:{asset}"),
+            ASSET_DUP_RATE_LIMIT,
+            now
+        ));
+        assert!(check_asset_bucket(
+            &buckets,
+            format!("asset_dup:{u1}:{asset}"),
+            ASSET_DUP_RATE_LIMIT,
+            now + std::time::Duration::from_secs(61)
+        ));
     }
 }
